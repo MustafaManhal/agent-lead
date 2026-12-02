@@ -186,7 +186,7 @@ function renderItem(i) {
           const cls = p === openPart && i === nextItem ? `${p.status} now` : p.status
           const k = partKey(i, n)
           const head = k ? h.head.replace(/^[a-z][.)]\s+/i, '') : h.head
-          return `<li class="${cls}" id="${esc(k ?? '')}"><i class="dot ${p.status}" title="${LABEL[p.status]}"></i>${keyChip(k)}<span>${inline(head)}</span></li>`
+          return `<li class="${cls}" id="${esc(k ?? '')}"><i class="dot ${p.status}" title="${LABEL[p.status]}"></i><span>${keyChip(k)}${inline(head)}</span></li>`
         })
         .join('')}</ol>`
     : ''
@@ -364,7 +364,7 @@ h3 { font: 500 11.5px/1 var(--font-mono); letter-spacing: .07em; text-transform:
 .parts { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
 .parts li { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 6px; font-size: 14px; color: var(--muted); }
 .parts li.partial, .parts li.todo { color: var(--ink); }
-.parts li.now span { font-weight: 600; }
+.parts li.now > span { font-weight: 600; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin: 0 4px 0 2px; vertical-align: baseline; }
 .parts .dot { margin: 6px 0 0; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px 16px; display: grid; gap: 10px; }
