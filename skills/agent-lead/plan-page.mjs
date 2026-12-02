@@ -43,12 +43,22 @@ const inline = (s) =>
 
 // Worker prompts (tools/prompts.mjs --json): each one belongs to the plan item its brief names.
 let PROMPTS = []
-try { if (promptsArg) PROMPTS = JSON.parse(readFileSync(promptsArg, 'utf8')).entries ?? [] } catch {}
+let WORKERS = []
+try {
+  if (promptsArg) {
+    const data = JSON.parse(readFileSync(promptsArg, 'utf8'))
+    PROMPTS = data.entries ?? []
+    WORKERS = data.workers ?? []
+  }
+} catch {}
 const normText = (s) => s.toLowerCase().replace(/[`*]/g, '').replace(/\s+/g, ' ')
 const promptsOf = (i) => PROMPTS.filter((p) => normText(i.text).includes(normText(p.item)))
 const keyChip = (k) => (k ? `<span class="key">${esc(k)}</span>` : '')
-const PSTATE = { ready: 'Paste this prompt', round: 'Paste this review round', report: 'Reported · lead reviews', done: 'Done' }
+const PSTATE = { ready: 'Paste this prompt', round: 'Paste this review round', report: 'Reported · lead reviews', wait: 'Waits', done: 'Done' }
 function promptBlock(p, withBrief = true) {
+  if (p.state === 'wait' || !p.prompt) {
+    return `<div class="prompt wait"><div class="prow">${keyChip(promptKey(p))}<span class="wk">${esc(p.worker ?? 'next free worker')}</span><span class="pst">Waits${p.waitFor ? ` · ${esc(p.waitFor)}` : ''}</span>${withBrief ? `<code>${esc(p.brief)}</code>` : ''}</div></div>`
+  }
   const waiting = p.state === 'report'
   return `<div class="prompt ${p.state}"><div class="prow">${keyChip(promptKey(p))}<span class="wk">${esc(p.worker)}</span><span class="pst">${PSTATE[p.state]}${p.round > 1 ? ` · round ${p.round}` : ''}</span>${withBrief ? `<code>${esc(p.brief)}</code>` : ''}${waiting ? '' : '<button type="button" class="copy">Copy prompt</button>'}</div>${waiting ? '' : `<pre>${esc(p.prompt)}</pre>`}</div>`
 }
@@ -201,7 +211,7 @@ function renderItem(i) {
   const tally = parts.length ? `<span class="ptally">${doneParts}/${parts.length} parts</span>` : ''
   // The task's prompt sits at the task: while it is open the prompt to paste, once done only who did it.
   const mine = promptsOf(i)
-  const prompts = i.status === 'done' ? (mine.length ? `<p class="by">${mine.map((p) => `${keyChip(promptKey(p))}${esc(p.worker)} · <code>${esc(p.brief)}</code>`).join(', ')}</p>` : '') : mine.filter((p) => p.state !== 'done').map((p) => promptBlock(p)).join('')
+  const prompts = i.status === 'done' ? (mine.length ? `<p class="by">${mine.map((p) => `${keyChip(promptKey(p))}${esc(p.worker ?? '')}${p.worker ? ' · ' : ''}<code>${esc(p.brief)}</code>`).join(', ')}</p>` : '') : mine.filter((p) => p.state !== 'done').map((p) => promptBlock(p)).join('')
   const cls = `item ${i.status}${i === nextItem ? ' next' : ''}${i.depth ? ' sub' : ''}`
   const k = keyOf(i)
   return `<li class="${cls}"${k ? ` id="${esc(k)}"` : ''}><span class="chip ${i.status}">${i === nextItem ? 'Next' : LABEL[i.status]}</span><div class="body"><p class="head">${keyChip(k)}${inline(head)}${tally}</p>${partList}${details}${prompts}</div></li>`
@@ -250,19 +260,27 @@ const nextHtml = nextItem
     })()
   : `<div class="next-card all-done"><span class="eyebrow">Next up</span><span class="what">Every item is done.</span></div>`
 
-// The Prompts panel: one card per worker with what it does now and what waits behind it.
+// The Prompts panel: one card per worker with what it does now, then one card with the tasks that wait and why.
 const openPrompts = PROMPTS.filter((p) => p.state !== 'done' && all.some((i) => i.status !== 'done' && promptsOf(i).includes(p)))
-const promptWorkers = [...new Set(PROMPTS.map((p) => p.worker))].sort()
+const promptWorkers = [...new Set([...WORKERS, ...PROMPTS.map((p) => p.worker).filter(Boolean)])].sort()
+const waitingPrompts = openPrompts.filter((p) => !p.worker)
 const panelHtml = PROMPTS.length
   ? `<section class="panel" aria-label="Worker prompts"><div class="phead"><span class="eyebrow">Prompts · ${openPrompts.length} open of ${PROMPTS.length} briefs</span></div><div class="pgrid">${promptWorkers
       .map((w) => {
         const mine = openPrompts.filter((p) => p.worker === w)
-        const now = mine[0]
-        return `<div class="pcard"><div class="prow"><span class="wk">${esc(w)}</span><span class="pst">${mine.length ? `${mine.length} open` : 'all done'}</span></div>${
-          now ? `<p class="pitem">${keyChip(promptKey(now))}${inline(headline(now.item).head)}</p>${promptBlock(now)}` : '<p class="pitem muted">Nothing left for this worker.</p>'
-        }${mine.length > 1 ? `<details class="more"><summary>${mine.length - 1} queued</summary>${mine.slice(1).map((p) => `<p class="pitem">${keyChip(promptKey(p))}${inline(headline(p.item).head)}</p>${promptBlock(p)}`).join('')}</details>` : ''}</div>`
+        const now = mine.find((p) => p.now) ?? mine[0]
+        const rest = mine.filter((p) => p !== now)
+        return `<div class="pcard"><div class="prow"><span class="wk">${esc(w)}</span><span class="pst">${now ? (now.now ? 'working' : 'waits') : 'free'}</span></div>${
+          now ? `<p class="pitem">${keyChip(promptKey(now))}${inline(headline(now.item).head)}</p>${promptBlock(now)}` : `<p class="pitem muted">${openPrompts.length ? 'Nothing free for this worker yet: see what waits.' : 'Nothing left for this worker.'}</p>`
+        }${rest.length ? `<details class="more"><summary>${rest.length} queued</summary>${rest.map((p) => `<p class="pitem">${keyChip(promptKey(p))}${inline(headline(p.item).head)}</p>${promptBlock(p)}`).join('')}</details>` : ''}</div>`
       })
-      .join('')}</div></section>`
+      .join('')}${
+      waitingPrompts.length
+        ? `<div class="pcard"><div class="prow"><span class="wk">Waiting</span><span class="pst">${waitingPrompts.length} task${waitingPrompts.length > 1 ? 's' : ''}</span></div><p class="pitem muted">Each goes to the next free worker once what it needs is done.</p><details class="more"><summary>Show the list</summary>${waitingPrompts
+            .map((p) => `<p class="pitem">${keyChip(promptKey(p))}${inline(headline(p.item).head)} <span class="muted">· ${esc(p.waitFor ?? '')}</span></p>`)
+            .join('')}</details></div>`
+        : ''
+    }</div></section>`
   : ''
 
 const name = docTitle ?? basename(src)
@@ -373,7 +391,8 @@ h3 { font: 500 11.5px/1 var(--font-mono); letter-spacing: .07em; text-transform:
 .pitem { margin: 0; font-weight: 500; overflow-wrap: anywhere; } .pitem.muted, .by { color: var(--muted); font-weight: 400; }
 .by { margin: 0; font-size: 12.5px; }
 .prompt { border: 1px solid var(--line); border-radius: 8px; background: var(--sunken); min-width: 0; }
-.prompt.report { border-style: dashed; }
+.prompt.report, .prompt.wait { border-style: dashed; }
+.prompt.wait .pst { white-space: normal; }
 .prow { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 6px 8px; font-size: 12.5px; }
 .pcard > .prow { padding: 0; }
 .wk { font: 500 11.5px/1 var(--font-mono); color: var(--accent); background: var(--accent-soft); padding: 4px 6px; border-radius: 5px; }

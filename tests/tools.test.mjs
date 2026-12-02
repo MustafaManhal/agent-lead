@@ -224,6 +224,51 @@ test('prompts follow each brief from ready to reported to round to done, and sho
   assert.doesNotMatch((await p.git('show', '--name-only', '--format=', 'HEAD')).stdout, /prompts\.json/)
 })
 
+test('prompts hand "Worker: any" tasks to free workers by needs, milestone and files', async (t) => {
+  const p = await project(t)
+  const plan = '# Plan\n\n## Milestones\n\n### M1. Brand\n- [x] Scaffold.\n- [ ] Brand directions.\n- [ ] Apply the brand.\n- [ ] Base components.\n- [ ] Site layout.\n\n### M2. Site\n- [ ] Home page.\n'
+  await writeFile(join(p.dir, 'docs/06-implementation-plan.md'), plan)
+  await writeFile(join(p.dir, '.agent-lead/config.json'), JSON.stringify({ plan: 'docs/06-implementation-plan.md', sharedFiles: ['src/i18n/messages/'] }))
+  const common = join(p.dir, '.git')
+  await writeFile(join(common, 'agent-lead-workers.json'), JSON.stringify({ workers: [{ name: 'w1', path: join(p.dir, '../w1'), branch: 'w1', port: 4100 }, { name: 'w2', path: join(p.dir, '../w2'), branch: 'w2', port: 4101 }] }))
+  const briefs = join(p.dir, '.agent-lead/briefs')
+  await rm(p.brief)
+  const brief = (n, item, needs, files) => writeFile(join(briefs, n), `# Task: ${item}\nItem: ${item}\nWorker: any\nNeeds: ${needs}\n\n## Files\n${files.map((f) => `\`${f}\``).join(', ')}\n\n## Report\nx\n`)
+  await brief('01-brand.md', 'Brand directions', 'none', ['research/brand/'])
+  await brief('02-apply.md', 'Apply the brand', 'M1-2', ['src/tokens.css'])
+  await brief('03-components.md', 'Base components', 'none', ['src/ui/', 'src/i18n/messages/'])
+  await brief('04-layout.md', 'Site layout', 'M1-1', ['src/ui/layout/', 'src/i18n/messages/en.json'])
+  await brief('05-home.md', 'Home page', 'M1', ['src/home/'])
+  const first = await p.node('prompts')
+  assert.match(first.out, /w1: 1 open, 0 done\n  now: M1-2 01-brand\.md — paste this prompt/)
+  assert.match(first.out, /Task M1-2\. You are the worker \(w1\)\. .*Work only in .*\/w1 \(dev server port 4100\)\./)
+  assert.match(first.out, /w2: 1 open, 0 done\n  now: M1-4 03-components\.md — paste this prompt/)
+  assert.match(first.out, /M1-3 02-apply\.md — needs M1-2/)
+  assert.match(first.out, /M1-5 04-layout\.md — files overlap M1-4 \(w2\)/)
+  assert.match(first.out, /M2-1 05-home\.md — after M1; needs M1/)
+  assert.deepEqual(JSON.parse(await readFile(join(briefs, '.assign.json'), 'utf8')), { '01-brand.md': 'w1', '03-components.md': 'w2' })
+  // The page shows one card per worker and one for what waits.
+  const json = join(p.dir, '.agent-lead/prompts.json')
+  await p.node('prompts', '--json', json)
+  const data = JSON.parse(await readFile(json, 'utf8'))
+  assert.deepEqual(data.workers, ['w1', 'w2'])
+  assert.equal(data.entries.find((e) => e.key === 'M1-3').prompt, null)
+  const page = await run('node', [join(skill, 'plan-page.mjs'), join(p.dir, 'docs/06-implementation-plan.md'), join(p.dir, 'page.html'), '--prompts', json])
+  assert.equal(page.code, 0, page.out)
+  const html = await readFile(join(p.dir, 'page.html'), 'utf8')
+  assert.match(html, /<span class="wk">Waiting<\/span><span class="pst">3 tasks<\/span>/)
+  assert.match(html, /Waits · needs M1-2/)
+  // Brand directions is ticked: w1 is free and takes the task that needed it; w2 keeps its task.
+  await writeFile(join(p.dir, 'docs/06-implementation-plan.md'), plan.replace('- [ ] Brand directions.', '- [x] Brand directions.'))
+  const second = await p.node('prompts')
+  assert.match(second.out, /w1: 1 open, 1 done\n  now: M1-3 02-apply\.md — paste this prompt/)
+  assert.match(second.out, /w2: 1 open, 0 done\n  now: M1-4 03-components\.md/)
+  // A task can be moved by hand.
+  await p.node('prompts', '--release', 'M1-4')
+  await p.node('prompts', '--assign', 'M1-5', 'w2')
+  assert.match((await p.node('prompts', '--worker', 'w2')).out, /now: M1-5 04-layout\.md — paste this prompt/)
+})
+
 test('task keys name every checklist item and part by milestone and position', async () => {
   const { planKeys, keyFor, milestoneTag } = await import(join(skill, 'tools/keys.mjs'))
   const plan = [

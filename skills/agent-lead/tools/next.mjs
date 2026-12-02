@@ -62,8 +62,8 @@ const norm = (s) => s.toLowerCase().replace(/[`*]/g, '').replace(/\s+/g, ' ')
 let briefs = []
 try { briefs = JSON.parse(readFileSync(promptsFile, 'utf8')).entries } catch {}
 const mine = briefs.filter((b) => b.state !== 'done' && norm(it.text).includes(norm(b.item)))
-if (mine.length) for (const b of mine) console.log(`\nBrief: .agent-lead/briefs/${b.brief} · ${b.worker} · ${b.state}${b.round > 1 ? ` (round ${b.round})` : ''}${b.state === 'report' ? ' — review it' : `\n${b.prompt}`}`)
-else console.log('\nBrief: MISSING. Every item gets its brief when the checklist is written (SKILL.md section 2b): write it now, with "Item:" and "Worker:" lines.')
+if (mine.length) for (const b of mine) console.log(`\nBrief: .agent-lead/briefs/${b.brief} · ${b.worker ?? 'not handed out'} · ${b.state}${b.round > 1 ? ` (round ${b.round})` : ''}${b.state === 'report' ? ' — review it' : b.prompt ? `\n${b.prompt}` : ` — ${b.waitFor}`}`)
+else console.log('\nBrief: MISSING. Every item gets its brief when the checklist is written (SKILL.md section 2b): write it now, with "Item:", "Worker:" and "Needs:" lines.')
 
 const STOP = new Set(
   'about above added adding after again along also another before below between built could does doing done each every first found from have lead user worker into item items like made make more most much only other same second should show shows still such than that their them then there these they third this those through under until using what when where which while will with within without would'.split(' '),

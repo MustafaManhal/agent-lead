@@ -41,8 +41,9 @@ session"). Use absolute paths: the worker's working folder differs from yours.
 ## Several workers at once
 
 When the user asks for parallel workers, create each checkout with `node <skill>/tools/worker.mjs add <name>` (or
-adopt one their tool made: `--path <dir>`), write one brief per worker with separate `## Files`, and give one
-prompt per worker, each naming its own checkout. `worker.mjs list` shows which have uncommitted work. Review and
+adopt one their tool made: `--path <dir>`), and give each worker the prompt `prompts.mjs` shows for it: briefs say
+`Worker: any`, and the tool picks for each free worker a task whose `Needs:` are done and whose `## Files` do not
+overlap another worker's task. The prompt names that worker's checkout and port. `worker.mjs list` shows which have uncommitted work. Review and
 land them one at a time (SKILL.md section 6b).
 
 ## Keeping the worker's checkout right

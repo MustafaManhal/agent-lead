@@ -1,20 +1,29 @@
 #!/usr/bin/env node
-// Every paste-ready worker prompt of the project, built from the briefs: one per brief, grouped by worker, in brief
-// order. The checklist page shows them at each task with a Copy button, and a "Prompts" panel at the top shows what
-// each worker does now. done.mjs and ship.mjs rebuild it, so a finished task drops out and the next prompt moves up.
-//   node <tools>/prompts.mjs                     each worker's current prompt and what is queued behind it
+// Every paste-ready worker prompt of the project, built from the briefs, and which worker does which task now. The
+// checklist page shows them at each task with a Copy button, and a "Prompts" panel at the top shows what each worker
+// does now and what waits. done.mjs and ship.mjs rebuild it, so a finished task frees its worker for the next one.
+//   node <tools>/prompts.mjs                     each worker's current prompt, then what waits and why
 //   node <tools>/prompts.mjs --all [--worker w]  every open prompt
 //   node <tools>/prompts.mjs --missing           open plan items that have no brief yet
+//   node <tools>/prompts.mjs --assign <key|brief> <worker>   hand a task to a worker by hand (--release <key|brief>)
 //   node <tools>/prompts.mjs --json <file>       the data the checklist page reads (written only when briefs exist)
-// A brief names its plan item and its worker near the top:  "Item: <the plan item's first words>"  and
-// "Worker: worker-1". Each prompt starts with the task key ("M0-3", tools/keys.mjs) so everyone names the task the same
-// way. Review rounds are <brief>-2.md, -3.md; the worker's report is <brief>.report.md.
-// State of a brief: ready (paste the prompt) → report (the worker reported: review it) → round (paste the review
-// round's prompt) → done (its plan item is ticked). Paths under the home folder are written with "~".
+// A brief names near the top: "Item: <the plan item's first words>", "Worker: any" (or a worker's name to pin it)
+// and "Needs: M1-2, M1-3a" (task keys, or a milestone such as "M0"; "none" when it needs nothing).
+// Assignment, for "Worker: any": every registered worker (tools/worker.mjs) without an open task gets the first brief,
+// in brief order, that (1) belongs to the lowest milestone with open work (the focus rule), (2) has every "Needs:"
+// key done, and (3) shares no path under "## Files" with a task another worker holds. Paths listed in the config's
+// "sharedFiles" (message catalogs, an index of exports) never count as a clash: the lead merges those when landing.
+// A brief with no "## Files" clashes with everything. The choice is kept in .agent-lead/briefs/.assign.json, so a
+// worker keeps its task until the task is ticked in the plan. A pinned brief goes to its worker in brief order.
+// Each prompt starts with the task key ("M0-3", tools/keys.mjs) and names the worker's checkout and port.
+// Review rounds are <brief>-2.md, -3.md; the worker's report is <brief>.report.md.
+// State of a brief: wait (not handed out yet: shows why) → ready (paste the prompt) → report (the worker reported:
+// review it) → round (paste the review round's prompt) → done (its plan item is ticked). Paths under the home
+// folder are written with "~".
 import { existsSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import { keyFor, planKeys } from './keys.mjs'
+import { keyDone, keyFor, planKeys, tagOf } from './keys.mjs'
 import { abs, config, git, options, root } from './lib.mjs'
 
 const args = process.argv.slice(2)
@@ -23,7 +32,10 @@ const jsonOut = o.opt('--json')
 const only = o.opt('--worker')
 const all = o.flag('--all')
 const missing = o.flag('--missing')
+const assignArg = o.opt('--assign')
+const releaseArg = o.opt('--release')
 const dir = abs('.agent-lead/briefs')
+const assignFile = path.join(dir, '.assign.json')
 const tilde = (p) => (p.startsWith(homedir() + path.sep) ? '~' + p.slice(homedir().length) : p)
 const files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.md') && !f.endsWith('.report.md')).sort() : []
 const names = new Set(files)
@@ -40,15 +52,30 @@ for (const f of files) {
   groups.set(base, g)
 }
 
-let checkouts = {}
+let registered = []
 try {
   const common = path.resolve(root, git('rev-parse', '--git-common-dir').stdout.trim())
-  for (const w of JSON.parse(readFileSync(path.join(common, 'agent-lead-workers.json'), 'utf8')).workers ?? []) checkouts[w.name] = w.path
+  registered = JSON.parse(readFileSync(path.join(common, 'agent-lead-workers.json'), 'utf8')).workers ?? []
 } catch {}
+const checkouts = Object.fromEntries(registered.map((w) => [w.name, w]))
 const plan = config.plan && existsSync(abs(config.plan)) ? readFileSync(abs(config.plan), 'utf8') : ''
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const lead = tilde(root)
 const KEYS = planKeys(plan)
+const shared = (config.sharedFiles ?? []).map((f) => f.replace(/^\.\//, ''))
+
+/** The backticked paths under "## Files", trimmed to the part before any glob; null when the brief has none. */
+function filesOf(text) {
+  const sec = /^## Files\s*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text)?.[1]
+  if (!sec) return null
+  const paths = [...sec.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim().replace(/^\.\//, '').replace(/[*{].*$/, ''))
+  return paths.filter((f) => f && !shared.some((s) => f === s || f.startsWith(s.endsWith('/') ? s : s + '/')))
+}
+const clash = (a, b) => {
+  if (a == null || b == null) return true
+  const under = (x, y) => x === y || (y.endsWith('/') ? x.startsWith(y) : x.startsWith(y + '/'))
+  return a.some((x) => b.some((y) => under(x, y) || under(y, x)))
+}
 
 const entries = [...groups.values()].map((g) => {
   const text = readFileSync(path.join(dir, g.base + '.md'), 'utf8')
@@ -57,49 +84,122 @@ const entries = [...groups.values()].map((g) => {
   const title = /^#\s*Task[^:]*:\s*(.+?)(?:\s*\([^)]*\))?\s*$/m.exec(head)?.[1]
   const item = (named && !named.startsWith('<') ? named : title ?? g.base).replace(/^["'`]|["'`]$/g, '')
   const key = keyFor(KEYS, item)
-  const task = key ? `Task ${key}. ` : ''
-  const worker = /^Worker:\s*([\w-]+)/m.exec(head)?.[1] ?? 'worker-1'
+  const pin = /^Worker:\s*([\w-]+)/m.exec(head)?.[1] ?? 'worker-1'
+  const needsLine = /^Needs:\s*(.+?)\s*$/m.exec(head)?.[1]
+  const needs = !needsLine || /^none\b/i.test(needsLine) ? [] : needsLine.split(/[,\s]+/).map((s) => s.replace(/[.;]$/, '')).filter((s) => /^[\w.]+-?[\w.]*$/.test(s) && /\d/.test(s))
   const size = /^Size:\s*(easy|hard)\b/m.exec(head)?.[1] ?? null
   const reportFile = path.join(dir, g.base + '.report.md')
   const report = existsSync(reportFile) ? readFileSync(reportFile, 'utf8') : null
   const reported = report == null ? 0 : Math.max(1, ...[...report.matchAll(/^##+ Round (\d+)/gm)].map((m) => Number(m[1])))
-  const done = new RegExp(`\\[x\\]( \\*\\*In order:\\*\\*)? ?${esc(item)}`).test(plan)
+  const done = new RegExp(`\\[x\\]( \\*\\*In order:\\*\\*)? ?${esc(item)}`).test(plan) || (key != null && keyDone(KEYS, key))
   const state = done ? 'done' : reported >= g.round ? 'report' : g.round > 1 ? 'round' : 'ready'
-  const briefPath = `${lead}/.agent-lead/briefs/${g.base}${g.round > 1 ? `-${g.round}` : ''}.md`
-  const reportPath = `${lead}/.agent-lead/briefs/${g.base}.report.md`
-  const where = checkouts[worker] ? `Work only in ${tilde(checkouts[worker])}.` : `Work only in your own checkout (${worker}).`
-  const prompt =
-    g.round > 1
-      ? `${task}You are ${worker}. Read ${briefPath} (review notes) and fix those points. Follow ${lead}/.agent-lead/WORKER.md. ${where} Never commit. Add a "Round ${g.round}" section to ${reportPath} when done, or if you run out of quota, then stop.`
-      : `${task}You are the worker (${worker}). Read ${lead}/.agent-lead/WORKER.md, then do the task in ${briefPath}. ${where} Never commit. When done, or if you run out of quota, write ${reportPath} as WORKER.md says, then stop.`
-  return { brief: g.base + '.md', key, item, worker, size, round: g.round, state, prompt }
+  return { brief: g.base + '.md', base: g.base, key, item, pin: pin === 'any' ? null : pin, needs, files: filesOf(text), size, round: g.round, state, started: reported > 0 || g.round > 1 }
+})
+
+// ---- Who does what --------------------------------------------------------------------------------------------
+let saved = {}
+try { saved = JSON.parse(readFileSync(assignFile, 'utf8')) } catch {}
+const before = JSON.stringify(saved)
+const find = (k) => entries.find((e) => e.key === k || e.brief === k || e.base === k)
+if (assignArg) {
+  const e = find(assignArg)
+  const w = args.find((a) => !a.startsWith("--"))
+  if (!e || !w || w.startsWith('--')) { console.log('usage: prompts.mjs --assign <key|brief> <worker>'); process.exit(2) }
+  for (const [b, x] of Object.entries(saved)) if (x === w && b !== e.brief && entries.find((y) => y.brief === b)?.state !== 'done') delete saved[b]
+  saved[e.brief] = w
+}
+if (releaseArg) { const e = find(releaseArg); if (e) delete saved[e.brief] }
+// Finished tasks stay in the file as a record of who did them; briefs that no longer exist leave it.
+for (const b of Object.keys(saved)) if (!entries.some((e) => e.brief === b)) delete saved[b]
+
+const open = entries.filter((e) => e.state !== 'done')
+const firstOpen = KEYS.find((k) => k.depth === 0 && !k.done)
+const phase = firstOpen ? tagOf(firstOpen.key) : null
+const unmet = (e) => e.needs.filter((k) => !keyDone(KEYS, k))
+const workerNames = [...new Set([...registered.map((w) => w.name), ...entries.map((e) => e.pin).filter(Boolean)])].sort()
+if (!workerNames.length) workerNames.push('worker-1')
+for (const e of open) e.worker = e.pin ?? saved[e.brief] ?? null
+// A worker's active task is its first open one; only active tasks block others by their files.
+const active = () => workerNames.map((w) => open.find((e) => e.worker === w)).filter(Boolean)
+/** Why a task cannot go to a worker now; empty when it can. */
+function reasonsFor(e, busy) {
+  const reasons = []
+  if (e.key && phase && tagOf(e.key) !== phase) reasons.push(`after ${phase}`)
+  const u = unmet(e)
+  if (u.length) reasons.push(`needs ${u.join(', ')}`)
+  const c = busy.find((b) => b !== e && clash(e.files, b.files))
+  if (c) reasons.push(`files overlap ${c.key ?? c.brief} (${c.worker})`)
+  return reasons
+}
+for (const w of workerNames) {
+  if (open.some((e) => e.worker === w)) continue
+  const busy = active()
+  const pick = open.find((e) => !e.worker && reasonsFor(e, busy).length === 0)
+  if (pick) { pick.worker = w; saved[pick.brief] = w }
+}
+if (JSON.stringify(saved) !== before && existsSync(dir)) writeFileSync(assignFile, JSON.stringify(saved, null, 1) + '\n')
+
+for (const e of entries) {
+  if (e.state === 'done') { e.worker = e.worker ?? e.pin ?? saved[e.brief] ?? null; continue }
+  const mine = e.worker ? open.filter((x) => x.worker === e.worker) : []
+  const u = unmet(e)
+  e.now = e.worker != null && mine[0] === e && (u.length === 0 || e.started)
+  if (!e.now && e.state === 'ready') {
+    e.state = 'wait'
+    e.waitFor = e.worker && mine[0] !== e ? `after ${mine[0].key ?? mine[0].brief} (${e.worker})` : reasonsFor(e, active()).join('; ') || 'a free worker'
+  }
+}
+const prompts = entries.map((e) => {
+  const w = e.worker
+  const co = w && checkouts[w]
+  const task = e.key ? `Task ${e.key}. ` : ''
+  const briefPath = `${lead}/.agent-lead/briefs/${e.base}${e.round > 1 ? `-${e.round}` : ''}.md`
+  const reportPath = `${lead}/.agent-lead/briefs/${e.base}.report.md`
+  const where = co ? `Work only in ${tilde(co.path)}${co.port ? ` (dev server port ${co.port})` : ''}.` : `Work only in your own checkout (${w}).`
+  const prompt = !w || e.state === 'wait'
+    ? null
+    : e.round > 1
+      ? `${task}You are ${w}. Read ${briefPath} (review notes) and fix those points. Follow ${lead}/.agent-lead/WORKER.md. ${where} Never commit. Add a "Round ${e.round}" section to ${reportPath} when done, or if you run out of quota, then stop.`
+      : `${task}You are the worker (${w}). Read ${lead}/.agent-lead/WORKER.md, then do the task in ${briefPath}. ${where} Never commit. When done, or if you run out of quota, write ${reportPath} as WORKER.md says, then stop.`
+  return { brief: e.brief, key: e.key, item: e.item, worker: w, size: e.size, round: e.round, state: e.state, now: Boolean(e.now), needs: e.needs, ...(e.waitFor ? { waitFor: e.waitFor } : {}), prompt }
 })
 
 if (jsonOut) {
   const file = path.resolve(jsonOut)
-  if (entries.length) writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), entries }, null, 1) + '\n')
+  if (prompts.length) writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), workers: workerNames, entries: prompts }, null, 1) + '\n')
   else rmSync(file, { force: true })
-  console.log(`${entries.length} brief(s): ${entries.filter((e) => e.state !== 'done').length} open`)
+  console.log(`${prompts.length} brief(s): ${prompts.filter((e) => e.state !== 'done').length} open`)
   process.exit(0)
 }
 if (missing) {
-  const open = plan.split('\n').map((l) => /^\s*- \[( |~)\]\s+(.*)$/.exec(l)?.[2]).filter(Boolean)
+  const openItems = plan.split('\n').map((l) => /^\s*- \[( |~)\]\s+(.*)$/.exec(l)?.[2]).filter(Boolean)
   const norm = (s) => s.toLowerCase().replace(/[`*]/g, '').replace(/\s+/g, ' ')
-  const none = open.filter((t) => !entries.some((e) => norm(t).includes(norm(e.item))))
+  const none = openItems.filter((t) => !entries.some((e) => norm(t).includes(norm(e.item))))
   const keyOfText = (t) => KEYS.find((k) => k.text.startsWith(t))?.key
-  console.log(none.length ? `${none.length} open item(s) without a brief:\n${none.map((t) => `  - ${keyOfText(t) ? keyOfText(t) + ' ' : ''}${t.slice(0, 110)}`).join('\n')}` : `every open item has a brief (${open.length} open)`)
+  console.log(none.length ? `${none.length} open item(s) without a brief:\n${none.map((t) => `  - ${keyOfText(t) ? keyOfText(t) + ' ' : ''}${t.slice(0, 110)}`).join('\n')}` : `every open item has a brief (${openItems.length} open)`)
   process.exit(none.length ? 1 : 0)
 }
-const LABEL = { ready: 'paste this prompt', round: 'paste this review round', report: 'reported: the lead reviews it', done: 'done' }
-const workers = [...new Set(entries.map((e) => e.worker))].sort().filter((w) => !only || w === only)
-if (!workers.length) console.log('no briefs yet in .agent-lead/briefs/ (write them for the whole phase: SKILL.md section 2b)')
-for (const w of workers) {
-  const mine = entries.filter((e) => e.worker === w && e.state !== 'done')
-  console.log(`${w}: ${mine.length} open, ${entries.filter((e) => e.worker === w && e.state === 'done').length} done`)
-  mine.forEach((e, i) => {
-    if (!all && i > 0) return
-    console.log(`  ${i === 0 ? 'now' : 'then'}: ${e.key ? e.key + ' ' : ''}${e.brief}${e.round > 1 ? ` (round ${e.round})` : ''} — ${LABEL[e.state]}`)
-    if (e.state !== 'report') console.log(`\n${e.prompt}\n`)
-  })
-  if (!all && mine.length > 1) console.log(`  queued: ${mine.slice(1).map((e) => (e.key ? `${e.key} ${e.brief}` : e.brief)).join(', ')}`)
+const LABEL = { ready: 'paste this prompt', round: 'paste this review round', report: 'reported: the lead reviews it', wait: 'waits', done: 'done' }
+const name = (e) => `${e.key ? e.key + ' ' : ''}${e.brief}${e.round > 1 ? ` (round ${e.round})` : ''}`
+if (!prompts.length) console.log('no briefs yet in .agent-lead/briefs/ (write them for the whole phase: SKILL.md section 2b)')
+else {
+  for (const w of workerNames.filter((x) => !only || x === only)) {
+    const mine = prompts.filter((e) => e.worker === w && e.state !== 'done')
+    const now = mine.find((e) => e.now) ?? mine[0]
+    console.log(`${w}: ${mine.length} open, ${prompts.filter((e) => e.worker === w && e.state === 'done').length} done`)
+    if (!now) console.log('  now: nothing free for this worker (see "waiting" below)')
+    else {
+      console.log(`  now: ${name(now)} — ${LABEL[now.state]}${now.waitFor ? ` (${now.waitFor})` : ''}`)
+      if (now.prompt && now.state !== 'report') console.log(`\n${now.prompt}\n`)
+    }
+    const rest = mine.filter((e) => e !== now)
+    if (all) for (const e of rest) console.log(`  then: ${name(e)} — ${LABEL[e.state]}${e.prompt ? `\n\n${e.prompt}\n` : ''}`)
+    else if (rest.length) console.log(`  queued: ${rest.map(name).join(', ')}`)
+  }
+  const waiting = prompts.filter((e) => e.state === 'wait' && !e.worker)
+  if (waiting.length && !only) {
+    console.log(`waiting: ${waiting.length} task(s), handed out in order as workers come free`)
+    for (const e of waiting.slice(0, all ? waiting.length : 6)) console.log(`  ${name(e)} — ${e.waitFor}`)
+    if (!all && waiting.length > 6) console.log(`  … ${waiting.length - 6} more (--all)`)
+  }
 }

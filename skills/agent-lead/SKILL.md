@@ -63,9 +63,11 @@ write **all** the briefs in the same sitting, one per item (one per part for spl
 that no later session has to write one:
 
 - Each brief from `templates/brief.md` into `.agent-lead/briefs/<NN>-<item>.md`, numbered in checklist order. Its
-  `Item:` line repeats the plan item's first words exactly; its `Worker:` line names who does it (`worker-1`, or
-  `worker-1` and `worker-2` in turn when the user wants two workers; items given to different workers in the same
-  phase must not share files under `## Files`).
+  `Item:` line repeats the plan item's first words exactly. `Worker: any` lets `prompts.mjs` hand it to whichever
+  worker is free (pin a worker's name only when one tool or account must do it). `Needs:` lists the task keys it
+  truly builds on (`M1-2, M1-3a`, a milestone such as `M0`, or `none`): keep it to real dependencies, not "every
+  earlier item", or parallel workers sit idle. `## Files` lists every path it may touch; two workers never hold
+  tasks whose files overlap. Never write a checkout path in a brief: the prompt names the worker's checkout.
 - Write what is known now: goal, the doc sections, the files, the checks, done-when. Where a brief depends on an
   earlier item, say "builds on item NN" instead of a commit hash; fill the hash in when that item lands.
 - `node <skill>/tools/prompts.mjs --missing` must print "every open item has a brief" (it exits 1 otherwise). Only
@@ -182,9 +184,14 @@ the lead checkout while the worker works:
 Several workers at once, in any tool. `tools/worker.mjs add <name>` gives each one its own worktree, branch, port
 and run log; `worker.mjs list` shows them with their state (running, stale, done).
 
-- Give parallel workers items that touch different files, from the same phase. Each brief's `## Files` section is
-  the contract: no path appears in two running briefs. Shared resources (one browser tab, a test database) go
+- `prompts.mjs` decides who does what (briefs with `Worker: any`): each free registered worker gets the first brief
+  of the current milestone whose `Needs:` are done and whose `## Files` do not overlap a task another worker holds.
+  The choice is kept in `.agent-lead/briefs/.assign.json` until the task is ticked; `--assign <key> <worker>` and
+  `--release <key>` move one by hand. Files every task appends to (message catalogs, an export index) go in the
+  config's `sharedFiles` so they do not block; resolve their merges at land. A worker with nothing free is told
+  why ("needs M1-2", "files overlap M1-3a (worker-2)"). Shared resources (one browser tab, a test database) go
   through `lock.mjs`.
+- Before handing a task over, do its lead pre-step (installs, generators) in the checkout of the worker it went to.
 - Pane: `agent-run <cli> <brief> --cd <worker path>` once per worker (start them in the background); a registered
   worktree gets its log (`runs/<name>.log`) and `AGENT_LEAD_PORT` on its own. `/agent <name>` shows one worker,
   `agent-view.mjs --all` one line per worker. Handoff: give one prompt per worker, each with its own checkout path;

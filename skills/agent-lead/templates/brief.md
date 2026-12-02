@@ -1,10 +1,12 @@
 # Task <NN>: <item name> (<milestone>, <FR-xx, …>)
 
 Item: <the plan item's first words, copied exactly, so the checklist page can show this prompt at that task>
-Worker: <worker-1 | worker-2 | …>
+Worker: any
+Needs: <task keys this builds on, e.g. "M1-2, M1-3a", or a milestone "M0"; "none" when nothing in this milestone>
 Size: <easy | hard>. Model: <from LEAD.md section 1>.
 
-Read `<lead checkout>/.agent-lead/WORKER.md` first. <One or two lines: what this builds on ("item NN" when
+Read `<lead checkout>/.agent-lead/WORKER.md` first. Work only in the checkout your prompt names (never write a
+checkout path here: whichever worker is free gets this brief). <One or two lines: what this builds on ("item NN" when
 written ahead; the commit hashes and file names once that item has landed). Which files the lead owns right now, if any.>
 
 Find files through `.agent-lead/repo-map.md` before searching. Your dev server port is `$AGENT_LEAD_PORT` when set.

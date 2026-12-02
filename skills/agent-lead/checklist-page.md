@@ -27,8 +27,9 @@ it up.
 ## 1b. Prompts on the page
 
 With briefs in `.agent-lead/briefs/`, the page also shows the worker prompts (`tools/prompts.mjs`): a **Prompts**
-panel at the top with one card per worker (the prompt to paste now, the rest queued), and the same prompt inside
-each open task, each with a Copy button. A reported task shows "lead reviews" instead of a prompt; a review round
+panel at the top with one card per worker (the prompt to paste now) and a **Waiting** card (tasks no worker can
+start yet, each with the reason: "needs M1-2", "files overlap M1-3a (worker-2)"), and the same prompt inside each
+open task, each with a Copy button. A reported task shows "lead reviews" instead of a prompt; a review round
 replaces the prompt with the round's; a ticked task keeps only who did it. `done` and `ship` rebuild all of it.
 Prompts hold file paths (the home folder is written as `~`): fine on a private page, worth a look before sharing it.
 

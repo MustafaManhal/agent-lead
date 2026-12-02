@@ -35,7 +35,8 @@ export function itemParts(text) {
 
 /**
  * Every checklist item of a plan with its key, in plan order:
- * [{ key, text, depth, parts: [{ key, text }] }]. Text is the item's full text (continuation lines joined).
+ * [{ key, text, depth, done, parts: [{ key, text, done }] }]. Text is the item's full text (continuation lines
+ * joined); done is true when the item (or part) is ticked [x].
  */
 export function planKeys(planText) {
   const out = []
@@ -86,7 +87,7 @@ export function planKeys(planText) {
         sub.set(parent, sub.get(parent) + 1)
         key = `${parent}.${sub.get(parent)}`
       }
-      last = { key, text: it[3], depth, parts: [] }
+      last = { key, text: it[3], depth, done: it[2] === 'x', parts: [] }
       out.push(last)
       continue
     }
@@ -96,7 +97,7 @@ export function planKeys(planText) {
     }
     last = null
   }
-  for (const item of out) item.parts = itemParts(item.text).parts.map((p) => ({ key: item.key + p.letter, text: p.text }))
+  for (const item of out) item.parts = itemParts(item.text).parts.map((p) => ({ key: item.key + p.letter, text: p.text, done: p.mark === 'x' }))
   return out
 }
 
@@ -109,4 +110,25 @@ export function keyFor(keys, itemText) {
   if (!want) return null
   for (const i of keys) for (const p of i.parts) if (norm(p.text).includes(want)) return p.key
   return keys.find((i) => norm(i.text).includes(want))?.key ?? null
+}
+
+/** The milestone tag of a key: "M1" for "M1-3a". */
+export const tagOf = (key) => key.replace(/-[^-]*$/, '')
+
+/**
+ * Whether a key names finished work: an item or part that is ticked, or a whole milestone ("M1") whose items are all
+ * ticked. Unknown keys count as not done, so a typo in a brief's "Needs:" line keeps the task waiting.
+ */
+export function keyDone(keys, key) {
+  const k = key.trim()
+  if (!k.includes('-')) {
+    const mine = keys.filter((i) => tagOf(i.key) === k)
+    return mine.length > 0 && mine.every((i) => i.done)
+  }
+  for (const i of keys) {
+    if (i.key === k) return i.done
+    const part = i.parts.find((p) => p.key === k)
+    if (part) return part.done || i.done
+  }
+  return false
 }
