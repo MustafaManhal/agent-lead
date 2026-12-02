@@ -7,12 +7,14 @@
 //   node <tools>/prompts.mjs --missing           open plan items that have no brief yet
 //   node <tools>/prompts.mjs --json <file>       the data the checklist page reads (written only when briefs exist)
 // A brief names its plan item and its worker near the top:  "Item: <the plan item's first words>"  and
-// "Worker: worker-1". Review rounds are <brief>-2.md, -3.md; the worker's report is <brief>.report.md.
+// "Worker: worker-1". Each prompt starts with the task key ("M0-3", tools/keys.mjs) so everyone names the task the same
+// way. Review rounds are <brief>-2.md, -3.md; the worker's report is <brief>.report.md.
 // State of a brief: ready (paste the prompt) → report (the worker reported: review it) → round (paste the review
 // round's prompt) → done (its plan item is ticked). Paths under the home folder are written with "~".
 import { existsSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { keyFor, planKeys } from './keys.mjs'
 import { abs, config, git, options, root } from './lib.mjs'
 
 const args = process.argv.slice(2)
@@ -46,6 +48,7 @@ try {
 const plan = config.plan && existsSync(abs(config.plan)) ? readFileSync(abs(config.plan), 'utf8') : ''
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const lead = tilde(root)
+const KEYS = planKeys(plan)
 
 const entries = [...groups.values()].map((g) => {
   const text = readFileSync(path.join(dir, g.base + '.md'), 'utf8')
@@ -53,6 +56,8 @@ const entries = [...groups.values()].map((g) => {
   const named = /^Item:\s*(.+?)\s*$/m.exec(head)?.[1]
   const title = /^#\s*Task[^:]*:\s*(.+?)(?:\s*\([^)]*\))?\s*$/m.exec(head)?.[1]
   const item = (named && !named.startsWith('<') ? named : title ?? g.base).replace(/^["'`]|["'`]$/g, '')
+  const key = keyFor(KEYS, item)
+  const task = key ? `Task ${key}. ` : ''
   const worker = /^Worker:\s*([\w-]+)/m.exec(head)?.[1] ?? 'worker-1'
   const size = /^Size:\s*(easy|hard)\b/m.exec(head)?.[1] ?? null
   const reportFile = path.join(dir, g.base + '.report.md')
@@ -65,9 +70,9 @@ const entries = [...groups.values()].map((g) => {
   const where = checkouts[worker] ? `Work only in ${tilde(checkouts[worker])}.` : `Work only in your own checkout (${worker}).`
   const prompt =
     g.round > 1
-      ? `You are ${worker}. Read ${briefPath} (review notes) and fix those points. Follow ${lead}/.agent-lead/WORKER.md. ${where} Never commit. Add a "Round ${g.round}" section to ${reportPath} when done, or if you run out of quota, then stop.`
-      : `You are the worker (${worker}). Read ${lead}/.agent-lead/WORKER.md, then do the task in ${briefPath}. ${where} Never commit. When done, or if you run out of quota, write ${reportPath} as WORKER.md says, then stop.`
-  return { brief: g.base + '.md', item, worker, size, round: g.round, state, prompt }
+      ? `${task}You are ${worker}. Read ${briefPath} (review notes) and fix those points. Follow ${lead}/.agent-lead/WORKER.md. ${where} Never commit. Add a "Round ${g.round}" section to ${reportPath} when done, or if you run out of quota, then stop.`
+      : `${task}You are the worker (${worker}). Read ${lead}/.agent-lead/WORKER.md, then do the task in ${briefPath}. ${where} Never commit. When done, or if you run out of quota, write ${reportPath} as WORKER.md says, then stop.`
+  return { brief: g.base + '.md', key, item, worker, size, round: g.round, state, prompt }
 })
 
 if (jsonOut) {
@@ -81,7 +86,8 @@ if (missing) {
   const open = plan.split('\n').map((l) => /^\s*- \[( |~)\]\s+(.*)$/.exec(l)?.[2]).filter(Boolean)
   const norm = (s) => s.toLowerCase().replace(/[`*]/g, '').replace(/\s+/g, ' ')
   const none = open.filter((t) => !entries.some((e) => norm(t).includes(norm(e.item))))
-  console.log(none.length ? `${none.length} open item(s) without a brief:\n${none.map((t) => `  - ${t.slice(0, 110)}`).join('\n')}` : `every open item has a brief (${open.length} open)`)
+  const keyOfText = (t) => KEYS.find((k) => k.text.startsWith(t))?.key
+  console.log(none.length ? `${none.length} open item(s) without a brief:\n${none.map((t) => `  - ${keyOfText(t) ? keyOfText(t) + ' ' : ''}${t.slice(0, 110)}`).join('\n')}` : `every open item has a brief (${open.length} open)`)
   process.exit(none.length ? 1 : 0)
 }
 const LABEL = { ready: 'paste this prompt', round: 'paste this review round', report: 'reported: the lead reviews it', done: 'done' }
@@ -92,8 +98,8 @@ for (const w of workers) {
   console.log(`${w}: ${mine.length} open, ${entries.filter((e) => e.worker === w && e.state === 'done').length} done`)
   mine.forEach((e, i) => {
     if (!all && i > 0) return
-    console.log(`  ${i === 0 ? 'now' : 'then'}: ${e.brief}${e.round > 1 ? ` (round ${e.round})` : ''} — ${LABEL[e.state]}`)
+    console.log(`  ${i === 0 ? 'now' : 'then'}: ${e.key ? e.key + ' ' : ''}${e.brief}${e.round > 1 ? ` (round ${e.round})` : ''} — ${LABEL[e.state]}`)
     if (e.state !== 'report') console.log(`\n${e.prompt}\n`)
   })
-  if (!all && mine.length > 1) console.log(`  queued: ${mine.slice(1).map((e) => e.brief).join(', ')}`)
+  if (!all && mine.length > 1) console.log(`  queued: ${mine.slice(1).map((e) => (e.key ? `${e.key} ${e.brief}` : e.brief)).join(', ')}`)
 }

@@ -4,6 +4,7 @@
 //   node <tools>/next.mjs [--all]          --all also lists every open item of that milestone
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { planKeys } from './keys.mjs'
 import { abs, config, root, run, toolsDir } from './lib.mjs'
 
 if (!config.plan) {
@@ -46,11 +47,13 @@ const inSection = open.filter((o) => o.section === it.section && o.sub === it.su
 const part = /\[( |~)\]\s*([^[]{8,200})/.exec(it.text)
 
 console.log(`${where} · ${config.plan}:${it.line}`)
-console.log(`[${it.status}] ${it.text.slice(0, 600)}${it.text.length > 600 ? '…' : ''}`)
+const KEYS = planKeys(plan.join('\n'))
+const keyOf = (o) => KEYS.find((k) => k.text === o.text)?.key
+console.log(`${keyOf(it) ? keyOf(it) + ' ' : ''}[${it.status}] ${it.text.slice(0, 600)}${it.text.length > 600 ? '…' : ''}`)
 if (part) console.log(`\nFirst open part: [${part[1]}] ${part[2].trim()}`)
 const blocked = items.filter((o) => o.status !== 'x' && waiting(o))
 console.log(`\nOpen in this milestone: ${inSection.length}${blocked.length ? ` · waiting on the user: ${blocked.map((b) => `${config.plan}:${b.line}`).join(', ')}` : ''}`)
-if (process.argv.includes('--all')) for (const o of inSection) console.log(`  ${config.plan}:${o.line} [${o.status}] ${o.text.slice(0, 110)}`)
+if (process.argv.includes('--all')) for (const o of inSection) console.log(`  ${keyOf(o) ?? ''} ${config.plan}:${o.line} [${o.status}] ${o.text.slice(0, 110)}`)
 
 // The item's brief was written with the checklist: show it and the prompt to hand over, or say that it is missing.
 const promptsFile = abs('.agent-lead/prompts.json')

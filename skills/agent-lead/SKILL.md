@@ -133,7 +133,7 @@ round. Say so in the checklist note and to the user.
 7. Republish the checklist page to the same URL once per ship (`checklist-page.md`), unless the user declined it or
    it is a local file. `done` and `ship` rebuild the local file after every change; splits, new items and reorders
    go out with the next ship, not as a publish of their own.
-8. Tell the user what landed, which checklist items changed, the new totals, the next item and the checklist page
+8. Tell the user what landed (name tasks by their key, such as `M0-3`; see `checklist-page.md` 1c), which checklist items changed, the new totals, the next item and the checklist page
    link. In Handoff mode, end with the next prompt in its own code block.
 
 `ship.mjs` also rebuilds the repo map and writes `.agent-lead/handoff.md`. In a long session, after a ship is the

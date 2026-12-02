@@ -32,6 +32,11 @@ each open task, each with a Copy button. A reported task shows "lead reviews" in
 replaces the prompt with the round's; a ticked task keeps only who did it. `done` and `ship` rebuild all of it.
 Prompts hold file paths (the home folder is written as `~`): fine on a private page, worth a look before sharing it.
 
+## 1c. Task keys
+Every item and part shows its key (`M0-3`, `M0-4a`; `tools/keys.mjs`), the prompts start with `Task <key>.`, and
+each item has the key as its anchor (`…#M0-3`). Use the key whenever you name a task to the user, in briefs and in
+status lines, so everyone means the same task. Keys follow plan order: add new items at the end of a milestone.
+
 ## 2. Build
 
 ```bash

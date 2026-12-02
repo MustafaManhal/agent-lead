@@ -10,9 +10,11 @@
 // Markers: "- [x]" done, "- [~]" in progress, "- [ ]" not started. Indented lines continue an item. Inline
 // "[x] a. …" markers inside an item are its parts. "## …" headings are milestones (only those that hold items, or
 // those matching --sections); "### …" headings, or a short plain line right before items, group items inside one.
-// Prints a JSON summary: { out, sections, done, partial, todo, percent, next }.
+// Every item shows its task key (tools/keys.mjs): "M0-3" is the third item of milestone M0, "M0-4a" a part of M0-4.
+// Prints a JSON summary: { out, sections, done, partial, todo, percent, next, nextKey }.
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
+import { keyFor, planKeys } from './tools/keys.mjs'
 
 const args = process.argv.slice(2)
 const flag = (name) => {
@@ -44,10 +46,11 @@ let PROMPTS = []
 try { if (promptsArg) PROMPTS = JSON.parse(readFileSync(promptsArg, 'utf8')).entries ?? [] } catch {}
 const normText = (s) => s.toLowerCase().replace(/[`*]/g, '').replace(/\s+/g, ' ')
 const promptsOf = (i) => PROMPTS.filter((p) => normText(i.text).includes(normText(p.item)))
+const keyChip = (k) => (k ? `<span class="key">${esc(k)}</span>` : '')
 const PSTATE = { ready: 'Paste this prompt', round: 'Paste this review round', report: 'Reported · lead reviews', done: 'Done' }
 function promptBlock(p, withBrief = true) {
   const waiting = p.state === 'report'
-  return `<div class="prompt ${p.state}"><div class="prow"><span class="wk">${esc(p.worker)}</span><span class="pst">${PSTATE[p.state]}${p.round > 1 ? ` · round ${p.round}` : ''}</span>${withBrief ? `<code>${esc(p.brief)}</code>` : ''}${waiting ? '' : '<button type="button" class="copy">Copy prompt</button>'}</div>${waiting ? '' : `<pre>${esc(p.prompt)}</pre>`}</div>`
+  return `<div class="prompt ${p.state}"><div class="prow">${keyChip(promptKey(p))}<span class="wk">${esc(p.worker)}</span><span class="pst">${PSTATE[p.state]}${p.round > 1 ? ` · round ${p.round}` : ''}</span>${withBrief ? `<code>${esc(p.brief)}</code>` : ''}${waiting ? '' : '<button type="button" class="copy">Copy prompt</button>'}</div>${waiting ? '' : `<pre>${esc(p.prompt)}</pre>`}</div>`
 }
 
 // ---- Parse ----------------------------------------------------------------------------------------------------
@@ -101,6 +104,14 @@ for (let i = 0; i < lines.length; i++) {
     group = { name: line.trim(), items: [] }
     section.groups.push(group)
   }
+}
+
+// Task keys, matched to the parsed items by their full text (both parsers join continuation lines the same way).
+const KEYS = planKeys(lines.join('\n'))
+const keyOf = (i) => KEYS.find((k) => k.text === i.text)?.key ?? null
+const partKey = (i, n) => KEYS.find((k) => k.text === i.text)?.parts[n]?.key ?? null
+function promptKey(p) {
+  return p.key ?? keyFor(KEYS, p.item)
 }
 
 // A milestone is a "##" section, or a "###" group named like one ("### M1. Accounts", "### Phase 2 — …").
@@ -170,10 +181,12 @@ function renderItem(i) {
   const openPart = parts.find((p) => p.status !== 'done')
   const partList = parts.length
     ? `<ol class="parts">${parts
-        .map((p) => {
+        .map((p, n) => {
           const h = headline(p.text)
           const cls = p === openPart && i === nextItem ? `${p.status} now` : p.status
-          return `<li class="${cls}"><i class="dot ${p.status}" title="${LABEL[p.status]}"></i><span>${inline(h.head)}</span></li>`
+          const k = partKey(i, n)
+          const head = k ? h.head.replace(/^[a-z][.)]\s+/i, '') : h.head
+          return `<li class="${cls}" id="${esc(k ?? '')}"><i class="dot ${p.status}" title="${LABEL[p.status]}"></i>${keyChip(k)}<span>${inline(head)}</span></li>`
         })
         .join('')}</ol>`
     : ''
@@ -188,9 +201,10 @@ function renderItem(i) {
   const tally = parts.length ? `<span class="ptally">${doneParts}/${parts.length} parts</span>` : ''
   // The task's prompt sits at the task: while it is open the prompt to paste, once done only who did it.
   const mine = promptsOf(i)
-  const prompts = i.status === 'done' ? (mine.length ? `<p class="by">${mine.map((p) => `${esc(p.worker)} · <code>${esc(p.brief)}</code>`).join(', ')}</p>` : '') : mine.filter((p) => p.state !== 'done').map((p) => promptBlock(p)).join('')
+  const prompts = i.status === 'done' ? (mine.length ? `<p class="by">${mine.map((p) => `${keyChip(promptKey(p))}${esc(p.worker)} · <code>${esc(p.brief)}</code>`).join(', ')}</p>` : '') : mine.filter((p) => p.state !== 'done').map((p) => promptBlock(p)).join('')
   const cls = `item ${i.status}${i === nextItem ? ' next' : ''}${i.depth ? ' sub' : ''}`
-  return `<li class="${cls}"><span class="chip ${i.status}">${i === nextItem ? 'Next' : LABEL[i.status]}</span><div class="body"><p class="head">${inline(head)}${tally}</p>${partList}${details}${prompts}</div></li>`
+  const k = keyOf(i)
+  return `<li class="${cls}"${k ? ` id="${esc(k)}"` : ''}><span class="chip ${i.status}">${i === nextItem ? 'Next' : LABEL[i.status]}</span><div class="body"><p class="head">${keyChip(k)}${inline(head)}${tally}</p>${partList}${details}${prompts}</div></li>`
 }
 
 function renderGroup(g) {
@@ -229,7 +243,8 @@ const nextHtml = nextItem
       const { lead, parts } = splitParts(nextItem.text)
       const openPart = parts.find((p) => p.status !== 'done')
       const what = openPart ? `${headline(lead).head} — ${headline(openPart.text).head}` : headline(lead).head
-      return `<a class="next-card" href="#${nextSection.id}"><span class="eyebrow">Next up · ${esc(nextSection.tag)} ${inline(nextSection.name)}</span><span class="what">${inline(what)}</span>${
+      const k = openPart ? partKey(nextItem, parts.indexOf(openPart)) : keyOf(nextItem)
+      return `<a class="next-card" href="#${esc(k ?? nextSection.id)}"><span class="eyebrow">Next up · ${esc(nextSection.tag)} ${inline(nextSection.name)}</span><span class="what">${keyChip(k)}${inline(what)}</span>${
         inProgress.length ? `<span class="also">Also in progress: ${inProgress.length} item${inProgress.length > 1 ? 's' : ''}</span>` : ''
       }</a>`
     })()
@@ -244,8 +259,8 @@ const panelHtml = PROMPTS.length
         const mine = openPrompts.filter((p) => p.worker === w)
         const now = mine[0]
         return `<div class="pcard"><div class="prow"><span class="wk">${esc(w)}</span><span class="pst">${mine.length ? `${mine.length} open` : 'all done'}</span></div>${
-          now ? `<p class="pitem">${inline(headline(now.item).head)}</p>${promptBlock(now)}` : '<p class="pitem muted">Nothing left for this worker.</p>'
-        }${mine.length > 1 ? `<details class="more"><summary>${mine.length - 1} queued</summary>${mine.slice(1).map((p) => `<p class="pitem">${inline(headline(p.item).head)}</p>${promptBlock(p)}`).join('')}</details>` : ''}</div>`
+          now ? `<p class="pitem">${keyChip(promptKey(now))}${inline(headline(now.item).head)}</p>${promptBlock(now)}` : '<p class="pitem muted">Nothing left for this worker.</p>'
+        }${mine.length > 1 ? `<details class="more"><summary>${mine.length - 1} queued</summary>${mine.slice(1).map((p) => `<p class="pitem">${keyChip(promptKey(p))}${inline(headline(p.item).head)}</p>${promptBlock(p)}`).join('')}</details>` : ''}</div>`
       })
       .join('')}</div></section>`
   : ''
@@ -341,6 +356,10 @@ h3 { font: 500 11.5px/1 var(--font-mono); letter-spacing: .07em; text-transform:
 .item.next .chip { background: var(--accent); color: var(--surface); }
 .body { display: grid; gap: 6px; min-width: 0; }
 .head { margin: 0; max-width: 70ch; overflow-wrap: anywhere; }
+.key { display: inline-block; font: 600 11.5px/1 var(--font-mono); color: var(--accent); background: var(--accent-soft); padding: 3px 6px; border-radius: 5px; margin-inline-end: 8px; vertical-align: 1px; white-space: nowrap; user-select: all; }
+.item.done .key, .parts .done .key { color: var(--muted); background: var(--todo-soft); }
+.item, .parts li { scroll-margin-top: 16px; }
+.item:target, .parts li:target { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
 .ptally { font: 500 11.5px/1 var(--font-mono); color: var(--muted); margin-left: 8px; white-space: nowrap; }
 .parts { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
 .parts li { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 6px; font-size: 14px; color: var(--muted); }
@@ -442,5 +461,5 @@ ${sectionHtml}
 `
 mkdirSync(dirname(out), { recursive: true })
 writeFileSync(out, html)
-const summary = { out, sections: milestones.length, done: total.done, partial: total.partial, todo: total.todo, percent: pct(total), prompts: openPrompts.length, next: nextItem ? headline(splitParts(nextItem.text).lead).head : null }
+const summary = { out, sections: milestones.length, done: total.done, partial: total.partial, todo: total.todo, percent: pct(total), prompts: openPrompts.length, next: nextItem ? headline(splitParts(nextItem.text).lead).head : null, nextKey: nextItem ? keyOf(nextItem) : null }
 console.log(JSON.stringify(summary))

@@ -36,6 +36,7 @@ Write the full path into the project's LEAD.md and briefs (section 4, Commands),
 | `intake.mjs [--label l] [--to heading] [--dry]` | Appends open GitHub issues (through `gh`, read only) to the plan as items with `#number` and a size tag; skips issues already there. |
 | `worker.mjs add\|list\|remove <name>` | Parallel workers in any tool: a worktree, branch, port and run log per worker; `list` shows uncommitted files and run state (running, stale, done). `maxWorkers` (3), `portBase` (4100) and `workerSetup` in the config. |
 | `../plan-page.mjs` | Builds the checklist page (`checklist-page.md`); `done` and `ship` call it for you. |
+| `keys.mjs` (module) | Task keys: `M0-3` is the third item of milestone M0, `M0-4a` part a of M0-4, `M0-4.1` a sub-item. The page, `prompts` and `next` show them; every prompt starts with `Task <key>.` Keys follow plan order, so add new items at the end of a milestone once keys are in use. |
 
 ## Reading and editing code cheaply
 
