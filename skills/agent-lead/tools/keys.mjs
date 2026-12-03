@@ -35,8 +35,9 @@ export function itemParts(text) {
 
 /**
  * Every checklist item of a plan with its key, in plan order:
- * [{ key, text, depth, done, parts: [{ key, text, done }] }]. Text is the item's full text (continuation lines
- * joined); done is true when the item (or part) is ticked [x].
+ * [{ key, text, depth, done, line, end, parts: [{ key, text, done }] }]. Text is the item's full text (continuation
+ * lines joined); done is true when the item (or part) is ticked [x]; line and end are the item's first and last line
+ * (0-based).
  */
 export function planKeys(planText) {
   const out = []
@@ -47,8 +48,9 @@ export function planKeys(planText) {
   const sub = new Map()
   let last = null
   let parent = null
-  for (const raw of planText.split('\n')) {
-    const line = raw.replace(/\s+$/, '')
+  const rows = planText.split('\n')
+  for (let at = 0; at < rows.length; at++) {
+    const line = rows[at].replace(/\s+$/, '')
     const h = /^(#{2,3})\s+(.*)$/.exec(line)
     if (h) {
       last = null
@@ -87,12 +89,13 @@ export function planKeys(planText) {
         sub.set(parent, sub.get(parent) + 1)
         key = `${parent}.${sub.get(parent)}`
       }
-      last = { key, text: it[3], depth, done: it[2] === 'x', parts: [] }
+      last = { key, text: it[3], depth, done: it[2] === 'x', parts: [], line: at, end: at }
       out.push(last)
       continue
     }
     if (last && /^\s{2,}\S/.test(line)) {
       last.text += ' ' + line.trim()
+      last.end = at
       continue
     }
     last = null
@@ -131,4 +134,41 @@ export function keyDone(keys, key) {
     if (part) return part.done || i.done
   }
   return false
+}
+
+/** The plan marker for a status name: "done" → "x", "partial" → "~", "todo" → " ". */
+export const MARKS = { done: 'x', partial: '~', todo: ' ' }
+
+/**
+ * The plan text with the marker of one item or part (found by its key) set to mark ("x", "~" or " "); null when the
+ * key is not in the plan. A part's marker is the n-th inline marker after the item's own, on any of its lines.
+ */
+export function setStatus(planText, key, mark) {
+  if (!['x', '~', ' '].includes(mark)) throw new Error(`setStatus: mark must be "x", "~" or " ", not ${JSON.stringify(mark)}`)
+  const lines = planText.split('\n')
+  for (const item of planKeys(planText)) {
+    if (item.key === key) {
+      lines[item.line] = lines[item.line].replace(/^(\s*- )\[(x|~| )\]/, `$1[${mark}]`)
+      return lines.join('\n')
+    }
+    const n = item.parts.findIndex((p) => p.key === key)
+    if (n < 0) continue
+    let seen = -1
+    for (let i = item.line; i <= item.end; i++) {
+      const start = i === item.line ? lines[i].indexOf(']') + 1 : 0
+      let hit = false
+      const tail = lines[i].slice(start).replace(/\[(x|~| )\]/g, (m) => {
+        seen++
+        if (seen !== n) return m
+        hit = true
+        return `[${mark}]`
+      })
+      if (hit) {
+        lines[i] = lines[i].slice(0, start) + tail
+        return lines.join('\n')
+      }
+    }
+    return null
+  }
+  return null
 }

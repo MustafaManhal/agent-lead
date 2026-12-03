@@ -1,12 +1,18 @@
 #!/usr/bin/env node
 // Every paste-ready worker prompt of the project, built from the briefs, and which worker does which task now. The
-// checklist page shows them at each task with a Copy button, and a "Prompts" panel at the top shows what each worker
+// checklist page shows them at each task with a Copy button, and a "Workers" panel at the top shows what each worker
 // does now and what waits. done.mjs and ship.mjs rebuild it, so a finished task frees its worker for the next one.
 //   node <tools>/prompts.mjs                     each worker's current prompt, then what waits and why
 //   node <tools>/prompts.mjs --all [--worker w]  every open prompt
 //   node <tools>/prompts.mjs --missing           open plan items that have no brief yet
-//   node <tools>/prompts.mjs --assign <key|brief> <worker>   hand a task to a worker by hand (--release <key|brief>)
-//   node <tools>/prompts.mjs --json <file>       the data the checklist page reads (written only when briefs exist)
+//   node <tools>/prompts.mjs --assign <key|brief> <worker>   hand a task to a worker by hand (--release <key|brief>
+//                                                gives it back to automatic assignment). A hand-assigned task beats
+//                                                the brief's "Worker:" pin; a worker given a second open task does it
+//                                                after its first (queued), it is never taken off the first.
+//   node <tools>/prompts.mjs --json <file>       the data the checklist page reads (written only when briefs exist):
+//                                                workers with their checkout line, each brief's prompt and a template
+//                                                ({{worker}}, {{where}}) so the page can show the prompt for any worker
+//                                                the owner picks, and the board edits already applied (board.mjs).
 // A brief names near the top: "Item: <the plan item's first words>", "Worker: any" (or a worker's name to pin it)
 // and "Needs: M1-2, M1-3a" (task keys, or a milestone such as "M0"; "none" when it needs nothing).
 // Assignment, for "Worker: any": every registered worker (tools/worker.mjs) without an open task gets the first brief,
@@ -92,8 +98,10 @@ const entries = [...groups.values()].map((g) => {
   const report = existsSync(reportFile) ? readFileSync(reportFile, 'utf8') : null
   const reported = report == null ? 0 : Math.max(1, ...[...report.matchAll(/^##+ Round (\d+)/gm)].map((m) => Number(m[1])))
   const done = new RegExp(`\\[x\\]( \\*\\*In order:\\*\\*)? ?${esc(item)}`).test(plan) || (key != null && keyDone(KEYS, key))
-  const state = done ? 'done' : reported >= g.round ? 'report' : g.round > 1 ? 'round' : 'ready'
-  return { brief: g.base + '.md', base: g.base, key, item, pin: pin === 'any' ? null : pin, needs, files: filesOf(text), size, round: g.round, state, started: reported > 0 || g.round > 1 }
+  // openState is what the brief is when its item is not ticked: the page needs it when the owner reopens a task.
+  const openState = reported >= g.round ? 'report' : g.round > 1 ? 'round' : 'ready'
+  const state = done ? 'done' : openState
+  return { brief: g.base + '.md', base: g.base, key, item, pin: pin === 'any' ? null : pin, needs, files: filesOf(text), size, round: g.round, state, openState, started: reported > 0 || g.round > 1 }
 })
 
 // ---- Who does what --------------------------------------------------------------------------------------------
@@ -105,10 +113,13 @@ if (assignArg) {
   const e = find(assignArg)
   const w = args.find((a) => !a.startsWith("--"))
   if (!e || !w || w.startsWith('--')) { console.log('usage: prompts.mjs --assign <key|brief> <worker>'); process.exit(2) }
-  for (const [b, x] of Object.entries(saved)) if (x === w && b !== e.brief && entries.find((y) => y.brief === b)?.state !== 'done') delete saved[b]
   saved[e.brief] = w
 }
-if (releaseArg) { const e = find(releaseArg); if (e) delete saved[e.brief] }
+if (releaseArg) {
+  const e = find(releaseArg)
+  if (!e) { console.log(`usage: prompts.mjs --release <key|brief> (no brief for ${releaseArg})`); process.exit(2) }
+  delete saved[e.brief]
+}
 // Finished tasks stay in the file as a record of who did them; briefs that no longer exist leave it.
 for (const b of Object.keys(saved)) if (!entries.some((e) => e.brief === b)) delete saved[b]
 
@@ -118,7 +129,10 @@ const phase = firstOpen ? tagOf(firstOpen.key) : null
 const unmet = (e) => e.needs.filter((k) => !keyDone(KEYS, k))
 const workerNames = [...new Set([...registered.map((w) => w.name), ...entries.map((e) => e.pin).filter(Boolean)])].sort()
 if (!workerNames.length) workerNames.push('worker-1')
-for (const e of open) e.worker = e.pin ?? saved[e.brief] ?? null
+for (const e of open) e.worker = saved[e.brief] ?? e.pin ?? null
+// A worker the owner named by hand counts even before it is registered.
+for (const e of open) if (e.worker && !workerNames.includes(e.worker)) workerNames.push(e.worker)
+workerNames.sort()
 // A worker's active task is its first open one; only active tasks block others by their files.
 const active = () => workerNames.map((w) => open.find((e) => e.worker === w)).filter(Boolean)
 /** Why a task cannot go to a worker now; empty when it can. */
@@ -140,7 +154,7 @@ for (const w of workerNames) {
 if (JSON.stringify(saved) !== before && existsSync(dir)) writeFileSync(assignFile, JSON.stringify(saved, null, 1) + '\n')
 
 for (const e of entries) {
-  if (e.state === 'done') { e.worker = e.worker ?? e.pin ?? saved[e.brief] ?? null; continue }
+  if (e.state === 'done') { e.worker = e.worker ?? saved[e.brief] ?? e.pin ?? null; continue }
   const mine = e.worker ? open.filter((x) => x.worker === e.worker) : []
   const u = unmet(e)
   e.now = e.worker != null && mine[0] === e && (u.length === 0 || e.started)
@@ -149,24 +163,35 @@ for (const e of entries) {
     e.waitFor = e.worker && mine[0] !== e ? `after ${mine[0].key ?? mine[0].brief} (${e.worker})` : reasonsFor(e, active()).join('; ') || 'a free worker'
   }
 }
-const prompts = entries.map((e) => {
-  const w = e.worker
-  const co = w && checkouts[w]
+/** The line that tells a worker where to work: its registered checkout and port, or its own checkout. */
+const whereOf = (w) => {
+  const co = checkouts[w]
+  return co ? `Work only in ${tilde(co.path)}${co.port ? ` (dev server port ${co.port})` : ''}.` : `Work only in your own checkout (${w}).`
+}
+/** A brief's prompt for worker w; with w "{{worker}}" and where "{{where}}" it is the template the page fills in. */
+function promptText(e, w, where) {
   const task = e.key ? `Task ${e.key}. ` : ''
   const briefPath = `${lead}/.agent-lead/briefs/${e.base}${e.round > 1 ? `-${e.round}` : ''}.md`
   const reportPath = `${lead}/.agent-lead/briefs/${e.base}.report.md`
-  const where = co ? `Work only in ${tilde(co.path)}${co.port ? ` (dev server port ${co.port})` : ''}.` : `Work only in your own checkout (${w}).`
-  const prompt = !w || e.state === 'wait'
-    ? null
-    : e.round > 1
-      ? `${task}You are ${w}. Read ${briefPath} (review notes) and fix those points. Follow ${lead}/.agent-lead/WORKER.md. ${where} Never commit. Add a "Round ${e.round}" section to ${reportPath} when done, or if you run out of quota, then stop.`
-      : `${task}You are the worker (${w}). Read ${lead}/.agent-lead/WORKER.md, then do the task in ${briefPath}. ${where} Never commit. When done, or if you run out of quota, write ${reportPath} as WORKER.md says, then stop.`
-  return { brief: e.brief, key: e.key, item: e.item, worker: w, size: e.size, round: e.round, state: e.state, now: Boolean(e.now), needs: e.needs, ...(e.waitFor ? { waitFor: e.waitFor } : {}), prompt }
+  return e.round > 1
+    ? `${task}You are ${w}. Read ${briefPath} (review notes) and fix those points. Follow ${lead}/.agent-lead/WORKER.md. ${where} Never commit. Add a "Round ${e.round}" section to ${reportPath} when done, or if you run out of quota, then stop.`
+    : `${task}You are the worker (${w}). Read ${lead}/.agent-lead/WORKER.md, then do the task in ${briefPath}. ${where} Never commit. When done, or if you run out of quota, write ${reportPath} as WORKER.md says, then stop.`
+}
+const prompts = entries.map((e) => {
+  const w = e.worker
+  const prompt = !w || e.state === 'wait' ? null : promptText(e, w, whereOf(w))
+  // The template stays for done tasks too: the owner can reopen a task on the page and give it to any worker.
+  const template = promptText(e, '{{worker}}', '{{where}}')
+  return { brief: e.brief, key: e.key, item: e.item, worker: w, size: e.size, round: e.round, state: e.state, openState: e.openState, now: Boolean(e.now), started: e.started, needs: e.needs, ...(e.waitFor ? { waitFor: e.waitFor } : {}), prompt, template }
 })
 
 if (jsonOut) {
   const file = path.resolve(jsonOut)
-  if (prompts.length) writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), workers: workerNames, entries: prompts }, null, 1) + '\n')
+  // Board edits (the owner's changes on the page) that board.mjs already applied: the page never shows them as pending.
+  let applied = []
+  try { applied = JSON.parse(readFileSync(path.join(dir, '.board.json'), 'utf8')).applied ?? [] } catch {}
+  const workers = workerNames.map((n) => ({ name: n, where: whereOf(n) }))
+  if (prompts.length) writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), workers, entries: prompts, applied }, null, 1) + '\n')
   else rmSync(file, { force: true })
   console.log(`${prompts.length} brief(s): ${prompts.filter((e) => e.state !== 'done').length} open`)
   process.exit(0)

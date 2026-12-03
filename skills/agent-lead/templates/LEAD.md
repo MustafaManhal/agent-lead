@@ -34,6 +34,8 @@ facts. Keep section 8 current.
 3. `ls -t .agent-lead/briefs | head`: the newest brief, and whether its `.report.md` exists.
 4. `node <skill>/tools/prompts.mjs --missing`: write any brief it lists before anything else. Find the first open
    item in the checklist. Rebuild the checklist page if the plan changed since its last publish.
+4b. Sync the owner's board when the page is published (`checklist-page.md` 1d): read the page's "edits", apply them
+   with `board.mjs`, republish, delete the handled edits.
 5. Tell the user in two or three lines where things stand and what comes next (and the next prompt in Handoff mode).
 
 ## 4. Commands
@@ -45,6 +47,7 @@ facts. Keep section 8 current.
 | Quick check (must pass before every commit) | `node <skill>/tools/check.mjs` |
 | Ship one item (checks, plan, page, commit) | `node <skill>/tools/ship.mjs "<item text>" "<subject>" --coauthor "<worker> <email>"` |
 | Every worker prompt, from the briefs | `node <skill>/tools/prompts.mjs` (`--all`, `--worker <name>`, `--missing`) |
+| The owner's board changes (page menus) | Artifact `read_db` (collection "edits", `out_dir`), then `node <skill>/tools/board.mjs apply <out_dir>`, republish, Artifact `write_db` with the printed batch |
 | Mechanical review (run first, no tokens) | `node <skill>/tools/verify.mjs <brief>` in the worker's checkout (`--tests-only` for a tests-first round) |
 | Merge the worker's branch | `node <skill>/tools/land.mjs <worker branch>` |
 | Repo map (rebuilt by ship) | `node <skill>/tools/map.mjs` → `.agent-lead/repo-map.md` |

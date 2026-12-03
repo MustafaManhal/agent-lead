@@ -43,8 +43,9 @@ The adapter supplies the Codex paths, setup and UI equivalents for the shared wo
   last ships, open briefs, workers); open LEAD.md for the fixed facts and skip what the handoff already answers.
 - **`.agent-lead/LEAD.md` exists** in the project (or in the lead checkout it names): read it fully, then do its
   "Start of every session" steps. It holds the workflow, the worker, every path, the commands, the conventions and
-  the current state. Tell the user in two or three lines where things stand and what comes next, with the checklist
-  page link. If LEAD.md has no "Checklist page" row yet, ask the user about the page once (`checklist-page.md`).
+  the current state. Sync the owner's board when the page is published (`checklist-page.md` 1d). Tell the user in
+  two or three lines where things stand and what comes next, with the checklist page link. If LEAD.md has no
+  "Checklist page" row yet, ask the user about the page once (`checklist-page.md`).
 - **It does not exist**: follow `project-setup.md`. It asks the user which workflow (Pane or Handoff) and which
   worker, wires up `.agent-lead/`, and sends you to `foundation.md` when the project has no product docs yet.
 - **Two tracks.** *Full*: the six docs (PRD, TRD, UI/UX design, app flow, backend schema, implementation plan); the
@@ -72,9 +73,10 @@ that no later session has to write one:
   earlier item, say "builds on item NN" instead of a commit hash; fill the hash in when that item lands.
 - `node <skill>/tools/prompts.mjs --missing` must print "every open item has a brief" (it exits 1 otherwise). Only
   then is setup finished. `done`, `ship` and the page build keep the prompts current from then on.
-- The checklist page shows each task's prompt at the task, with a Copy button, and a **Prompts** panel at the top
+- The checklist page shows each task's prompt at the task, with a Copy button, and a **Workers** panel at the top
   with what each worker does now and what is queued. When a task is ticked its prompt folds away and the worker's
-  next one moves up. `prompts.mjs` prints the same in the terminal.
+  next one moves up. `prompts.mjs` prints the same in the terminal. On the published page the owner sets a task's
+  status and picks its worker with menus; the lead applies those changes at each board sync (`checklist-page.md` 1d).
 - A new item (a split, a finding, an issue from `intake`) gets its brief in the same turn it enters the checklist.
   A plan change that makes a brief wrong means fixing that brief then, not at hand-over.
 
@@ -103,7 +105,8 @@ that no later session has to write one:
    item with real logic, make it **tests first**: this brief asks only for failing tests written from the spec;
    you check them (`verify.mjs <brief> --tests-only` records them), then a round asks for the code that makes them
    pass. After that, `verify.mjs` fails if the build round edits those tests.
-4. **Hand it over.** Pane: launch it (`workflows/pane.md`). Handoff: give the user the paste-ready prompt in its own
+4. **Hand it over.** Sync the owner's board first (`checklist-page.md` 1d): the owner may have moved the task to
+   another worker. Pane: launch it (`workflows/pane.md`). Handoff: give the user the paste-ready prompt in its own
    code block (`workflows/handoff.md`); the same prompt is on the checklist page at the task, and the user may
    copy it from there without asking you.
 5. **Review** when the worker finishes (Pane: the run ends; Handoff: the user says "report ready"). Run
@@ -132,8 +135,8 @@ round. Say so in the checklist note and to the user.
    rounds, worker tokens and seconds from the `USAGE` line `agent-run` prints or the pane; in Handoff what the user
    reports, else "n/a"), what is next, any blocker. Update LEAD.md's "Current state". Commit them. When one item
    needs three rounds or more, say so to the user: the brief or the model was wrong for it.
-7. Republish the checklist page to the same URL once per ship (`checklist-page.md`), unless the user declined it or
-   it is a local file. `done` and `ship` rebuild the local file after every change; splits, new items and reorders
+7. Sync the owner's board, then republish the checklist page to the same URL once per ship (`checklist-page.md`),
+   unless the user declined it or it is a local file. `done` and `ship` rebuild the local file after every change; splits, new items and reorders
    go out with the next ship, not as a publish of their own.
 8. Tell the user what landed (name tasks by their key, such as `M0-3`; see `checklist-page.md` 1c), which checklist items changed, the new totals, the next item and the checklist page
    link. In Handoff mode, end with the next prompt in its own code block.
@@ -187,7 +190,8 @@ and run log; `worker.mjs list` shows them with their state (running, stale, done
 - `prompts.mjs` decides who does what (briefs with `Worker: any`): each free registered worker gets the first brief
   of the current milestone whose `Needs:` are done and whose `## Files` do not overlap a task another worker holds.
   The choice is kept in `.agent-lead/briefs/.assign.json` until the task is ticked; `--assign <key> <worker>` and
-  `--release <key>` move one by hand. Files every task appends to (message catalogs, an export index) go in the
+  `--release <key>` move one by hand (the owner does the same with the page's worker menus). A worker given a second
+  task does it after its first; it is never taken off a task it holds. Files every task appends to (message catalogs, an export index) go in the
   config's `sharedFiles` so they do not block; resolve their merges at land. A worker with nothing free is told
   why ("needs M1-2", "files overlap M1-3a (worker-2)"). Shared resources (one browser tab, a test database) go
   through `lock.mjs`.

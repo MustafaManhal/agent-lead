@@ -5,15 +5,21 @@
 //
 //   node plan-page.mjs <plan.md> [out.html] [--title "Project plan"] [--lede "One sentence."] [--sections "<regex>"]
 //                      [--prompts prompts.json]   worker prompts from tools/prompts.mjs: shown at each task with a
-//                                                 Copy button, and in a "Prompts" panel per worker at the top
+//                                                 Copy button, and in a "Workers" panel at the top (who does what)
+//
+// The board (board-view.mjs): published with the db and user capabilities, the page lets the owner set each task's
+// status and pick the worker for each brief. The page saves those changes in its db; tools/board.mjs applies them to
+// the plan and the assignments, and the page shows them as waiting for the lead until then. Without the
+// capabilities (or for a viewer who cannot write) the page is read-only.
 //
 // Markers: "- [x]" done, "- [~]" in progress, "- [ ]" not started. Indented lines continue an item. Inline
 // "[x] a. …" markers inside an item are its parts. "## …" headings are milestones (only those that hold items, or
 // those matching --sections); "### …" headings, or a short plain line right before items, group items inside one.
 // Every item shows its task key (tools/keys.mjs): "M0-3" is the third item of milestone M0, "M0-4a" a part of M0-4.
-// Prints a JSON summary: { out, sections, done, partial, todo, percent, next, nextKey }.
+// Prints a JSON summary: { out, sections, done, partial, todo, percent, prompts, next, nextKey }.
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
+import { boardClient, boardView } from './board-view.mjs'
 import { keyFor, planKeys } from './tools/keys.mjs'
 
 const args = process.argv.slice(2)
@@ -42,26 +48,18 @@ const inline = (s) =>
     .replace(/\[(x|~| )\]/g, (_, m) => `<i class="dot ${STATUS[m]}" title="${LABEL[STATUS[m]]}"></i>`)
 
 // Worker prompts (tools/prompts.mjs --json): each one belongs to the plan item its brief names.
-let PROMPTS = []
-let WORKERS = []
+let PROMPT_DATA = null
 try {
-  if (promptsArg) {
-    const data = JSON.parse(readFileSync(promptsArg, 'utf8'))
-    PROMPTS = data.entries ?? []
-    WORKERS = data.workers ?? []
-  }
+  if (promptsArg) PROMPT_DATA = JSON.parse(readFileSync(promptsArg, 'utf8'))
 } catch {}
+const PROMPTS = PROMPT_DATA?.entries ?? []
+// Older prompts.json files list workers as plain names.
+const WORKERS = (PROMPT_DATA?.workers ?? [])
+  .map((w) => (typeof w === 'string' ? { name: w, where: `Work only in your own checkout (${w}).` } : w))
+  .filter((w) => w && typeof w.name === 'string')
 const normText = (s) => s.toLowerCase().replace(/[`*]/g, '').replace(/\s+/g, ' ')
 const promptsOf = (i) => PROMPTS.filter((p) => normText(i.text).includes(normText(p.item)))
 const keyChip = (k) => (k ? `<span class="key">${esc(k)}</span>` : '')
-const PSTATE = { ready: 'Paste this prompt', round: 'Paste this review round', report: 'Reported · lead reviews', wait: 'Waits', done: 'Done' }
-function promptBlock(p, withBrief = true) {
-  if (p.state === 'wait' || !p.prompt) {
-    return `<div class="prompt wait"><div class="prow">${keyChip(promptKey(p))}<span class="wk">${esc(p.worker ?? 'next free worker')}</span><span class="pst">Waits${p.waitFor ? ` · ${esc(p.waitFor)}` : ''}</span>${withBrief ? `<code>${esc(p.brief)}</code>` : ''}</div></div>`
-  }
-  const waiting = p.state === 'report'
-  return `<div class="prompt ${p.state}"><div class="prow">${keyChip(promptKey(p))}<span class="wk">${esc(p.worker)}</span><span class="pst">${PSTATE[p.state]}${p.round > 1 ? ` · round ${p.round}` : ''}</span>${withBrief ? `<code>${esc(p.brief)}</code>` : ''}${waiting ? '' : '<button type="button" class="copy">Copy prompt</button>'}</div>${waiting ? '' : `<pre>${esc(p.prompt)}</pre>`}</div>`
-}
 
 // ---- Parse ----------------------------------------------------------------------------------------------------
 const lines = readFileSync(src, 'utf8').split('\n')
@@ -120,9 +118,6 @@ for (let i = 0; i < lines.length; i++) {
 const KEYS = planKeys(lines.join('\n'))
 const keyOf = (i) => KEYS.find((k) => k.text === i.text)?.key ?? null
 const partKey = (i, n) => KEYS.find((k) => k.text === i.text)?.parts[n]?.key ?? null
-function promptKey(p) {
-  return p.key ?? keyFor(KEYS, p.item)
-}
 
 // A milestone is a "##" section, or a "###" group named like one ("### M1. Accounts", "### Phase 2 — …").
 const MILESTONE = /^(Phase|Milestone|Stage|Sprint|M|P)\s*(\d+)\s*[.—–:-]\s*(.*)$/i
@@ -178,6 +173,46 @@ const nextItem = all.find((i) => i.status !== 'done') ?? null
 const nextSection = nextItem ? milestones.find((s) => itemsOf(s).includes(nextItem)) : null
 const inProgress = all.filter((i) => i.status === 'partial' && i !== nextItem)
 
+// ---- Board ----------------------------------------------------------------------------------------------------
+// The data the page embeds (board-view.mjs): every task's status, the workers, and every brief with its prompt and a
+// template for any worker the owner picks. The build renders it with the same functions the page uses.
+const tasks = []
+for (const i of all) {
+  const k = keyOf(i)
+  if (!k) continue
+  tasks.push({ key: k, status: i.status })
+  splitParts(i.text).parts.forEach((p, n) => {
+    const pk = partKey(i, n)
+    if (pk) tasks.push({ key: pk, status: p.status, parent: k })
+  })
+}
+const briefs = PROMPTS.map((p) => ({
+  brief: p.brief,
+  key: p.key ?? keyFor(KEYS, p.item),
+  title: inline(headline(p.item).head),
+  items: [],
+  worker: p.worker ?? null,
+  state: p.state,
+  openState: p.openState ?? (p.state === 'done' || p.state === 'wait' ? 'ready' : p.state),
+  round: p.round ?? 1,
+  now: Boolean(p.now),
+  started: Boolean(p.started),
+  needs: p.needs ?? [],
+  waitFor: p.waitFor ?? null,
+  prompt: p.prompt ?? null,
+  template: p.template ?? null,
+}))
+for (const i of all) {
+  const k = keyOf(i)
+  if (k) for (const p of promptsOf(i)) briefs[PROMPTS.indexOf(p)].items.push(k)
+}
+const BOARD = { v: 1, at: PROMPT_DATA?.at ?? null, next: nextItem ? keyOf(nextItem) : null, workers: WORKERS, tasks, briefs, applied: PROMPT_DATA?.applied ?? [] }
+const V = boardView()
+const VIEW = V.resolve(BOARD, [])
+const RO = { editable: false, names: WORKERS.map((w) => w.name) }
+const statusSlot = (k, status, part, next = false) =>
+  `<span class="st${part ? ' part' : ''}"${k ? ` data-status-of="${esc(k)}"` : ''}>${V.statusHtml({ key: k, status, next, part })}</span>`
+
 // ---- Render ---------------------------------------------------------------------------------------------------
 const bar = (c, cls = 'bar') => {
   const n = c.done + c.partial + c.todo || 1
@@ -196,7 +231,7 @@ function renderItem(i) {
           const cls = p === openPart && i === nextItem ? `${p.status} now` : p.status
           const k = partKey(i, n)
           const head = k ? h.head.replace(/^[a-z][.)]\s+/i, '') : h.head
-          return `<li class="${cls}" id="${esc(k ?? '')}"><i class="dot ${p.status}" title="${LABEL[p.status]}"></i><span>${keyChip(k)}${inline(head)}</span></li>`
+          return `<li class="${cls}" id="${esc(k ?? '')}">${statusSlot(k, p.status, true)}<span>${keyChip(k)}${inline(head)}</span></li>`
         })
         .join('')}</ol>`
     : ''
@@ -209,12 +244,11 @@ function renderItem(i) {
       : ''
   const doneParts = parts.filter((p) => p.status === 'done').length
   const tally = parts.length ? `<span class="ptally">${doneParts}/${parts.length} parts</span>` : ''
-  // The task's prompt sits at the task: while it is open the prompt to paste, once done only who did it.
-  const mine = promptsOf(i)
-  const prompts = i.status === 'done' ? (mine.length ? `<p class="by">${mine.map((p) => `${keyChip(promptKey(p))}${esc(p.worker ?? '')}${p.worker ? ' · ' : ''}<code>${esc(p.brief)}</code>`).join(', ')}</p>` : '') : mine.filter((p) => p.state !== 'done').map((p) => promptBlock(p)).join('')
+  // The task's briefs sit at the task: open ones with the prompt to paste, finished ones with who did them.
   const cls = `item ${i.status}${i === nextItem ? ' next' : ''}${i.depth ? ' sub' : ''}`
   const k = keyOf(i)
-  return `<li class="${cls}"${k ? ` id="${esc(k)}"` : ''}><span class="chip ${i.status}">${i === nextItem ? 'Next' : LABEL[i.status]}</span><div class="body"><p class="head">${keyChip(k)}${inline(head)}${tally}</p>${partList}${details}${prompts}</div></li>`
+  const prompts = k && briefs.some((b) => b.items.includes(k)) ? `<div class="briefs" data-briefs-of="${esc(k)}">${V.taskBriefsHtml(VIEW, k, RO)}</div>` : ''
+  return `<li class="${cls}"${k ? ` id="${esc(k)}"` : ''}>${statusSlot(k, i.status, false, i === nextItem)}<div class="body"><p class="head">${keyChip(k)}${inline(head)}${tally}</p>${partList}${details}${prompts}</div></li>`
 }
 
 function renderGroup(g) {
@@ -260,28 +294,11 @@ const nextHtml = nextItem
     })()
   : `<div class="next-card all-done"><span class="eyebrow">Next up</span><span class="what">Every item is done.</span></div>`
 
-// The Prompts panel: one card per worker with what it does now, then one card with the tasks that wait and why.
-const openPrompts = PROMPTS.filter((p) => p.state !== 'done' && all.some((i) => i.status !== 'done' && promptsOf(i).includes(p)))
-const promptWorkers = [...new Set([...WORKERS, ...PROMPTS.map((p) => p.worker).filter(Boolean)])].sort()
-const waitingPrompts = openPrompts.filter((p) => !p.worker)
-const panelHtml = PROMPTS.length
-  ? `<section class="panel" aria-label="Worker prompts"><div class="phead"><span class="eyebrow">Prompts · ${openPrompts.length} open of ${PROMPTS.length} briefs</span></div><div class="pgrid">${promptWorkers
-      .map((w) => {
-        const mine = openPrompts.filter((p) => p.worker === w)
-        const now = mine.find((p) => p.now) ?? mine[0]
-        const rest = mine.filter((p) => p !== now)
-        return `<div class="pcard"><div class="prow"><span class="wk">${esc(w)}</span><span class="pst">${now ? (now.now ? 'working' : 'waits') : 'free'}</span></div>${
-          now ? `<p class="pitem">${keyChip(promptKey(now))}${inline(headline(now.item).head)}</p>${promptBlock(now)}` : `<p class="pitem muted">${openPrompts.length ? 'Nothing free for this worker yet: see what waits.' : 'Nothing left for this worker.'}</p>`
-        }${rest.length ? `<details class="more"><summary>${rest.length} queued</summary>${rest.map((p) => `<p class="pitem">${keyChip(promptKey(p))}${inline(headline(p.item).head)}</p>${promptBlock(p)}`).join('')}</details>` : ''}</div>`
-      })
-      .join('')}${
-      waitingPrompts.length
-        ? `<div class="pcard"><div class="prow"><span class="wk">Waiting</span><span class="pst">${waitingPrompts.length} task${waitingPrompts.length > 1 ? 's' : ''}</span></div><p class="pitem muted">Each goes to the next free worker once what it needs is done.</p><details class="more"><summary>Show the list</summary>${waitingPrompts
-            .map((p) => `<p class="pitem">${keyChip(promptKey(p))}${inline(headline(p.item).head)} <span class="muted">· ${esc(p.waitFor ?? '')}</span></p>`)
-            .join('')}</details></div>`
-        : ''
-    }</div></section>`
-  : ''
+// The Workers panel (who does what) and the bar for the owner's changes are rendered by board-view.mjs.
+const panelHtml = briefs.length ? `<section class="panel" id="workers" aria-label="Workers">${V.panelHtml(VIEW, RO)}</section>` : ''
+const openBriefs = VIEW.briefs.filter((b) => b.state !== 'done').length
+const clientCode = `(${String(boardClient)})((${String(boardView)})())`
+if (/<\/script|<!--/i.test(clientCode)) throw new Error('board-view.mjs must not contain "</script" or "<!--"')
 
 const name = docTitle ?? basename(src)
 const updated = statSync(src).mtime.toISOString().slice(0, 16).replace('T', ' ')
@@ -314,6 +331,7 @@ const html = `<title>${esc(name)}</title>
   --done: #4cc487; --done-soft: #14301f; --partial: #e6a74a; --partial-soft: #36280f; --todo: #687582; --todo-soft: #1e262e;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
   margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 var(--font-body);
   padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
@@ -364,12 +382,13 @@ nav a:hover, nav a:focus-visible { border-color: var(--accent); outline: none; }
 .content { padding: 0 18px 12px; display: grid; gap: 6px; }
 h3 { font: 500 11.5px/1 var(--font-mono); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); margin: 12px 0 2px; }
 .items { list-style: none; margin: 0; padding: 0; }
-.item { display: grid; grid-template-columns: 94px minmax(0, 1fr); gap: 12px; padding: 11px 0; border-top: 1px solid var(--line); }
+.item { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 12px; padding: 11px 0; border-top: 1px solid var(--line); }
 .items > .item:first-child { border-top: 0; }
 .item.sub { padding-left: 22px; }
 .item.done .head { color: var(--muted); }
 .item.next { background: linear-gradient(90deg, var(--accent-soft), transparent 60%); margin-inline: -18px; padding-inline: 18px; border-radius: 8px; }
-.chip { font: 600 10.5px/1 var(--font-body); letter-spacing: .05em; text-transform: uppercase; padding: 5px 7px; border-radius: 5px; justify-self: start; align-self: start; margin-top: 2px; white-space: nowrap; }
+.st { justify-self: start; align-self: start; margin-top: 2px; display: inline-flex; min-width: 0; max-width: 100%; }
+.chip { font: 600 10.5px/1 var(--font-body); letter-spacing: .05em; text-transform: uppercase; padding: 5px 7px; border-radius: 5px; white-space: nowrap; }
 .chip.done { background: var(--done-soft); color: var(--done); } .chip.partial { background: var(--partial-soft); color: var(--partial); } .chip.todo { background: var(--todo-soft); color: var(--muted); }
 .item.next .chip { background: var(--accent); color: var(--surface); }
 .body { display: grid; gap: 6px; min-width: 0; }
@@ -380,7 +399,8 @@ h3 { font: 500 11.5px/1 var(--font-mono); letter-spacing: .07em; text-transform:
 .item:target, .parts li:target { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
 .ptally { font: 500 11.5px/1 var(--font-mono); color: var(--muted); margin-left: 8px; white-space: nowrap; }
 .parts { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
-.parts li { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 6px; font-size: 14px; color: var(--muted); }
+.parts li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; font-size: 14px; color: var(--muted); }
+.st.part { min-width: 14px; margin-top: 0; }
 .parts li.partial, .parts li.todo { color: var(--ink); }
 .parts li.now > span { font-weight: 600; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin: 0 4px 0 2px; vertical-align: baseline; }
@@ -402,6 +422,26 @@ h3 { font: 500 11.5px/1 var(--font-mono); letter-spacing: .07em; text-transform:
 .copy:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .prompt pre { margin: 0; padding: 8px 10px; border-top: 1px solid var(--line); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 .dot.done { background: var(--done); } .dot.partial { background: var(--partial); } .dot.todo { box-shadow: inset 0 0 0 1.5px var(--todo); }
+/* The board: the owner's status and worker menus, and the bar that lists changes waiting for the lead. */
+.chip-sel, .dot-sel, .wsel { appearance: none; -webkit-appearance: none; border: 0; border-radius: 5px; cursor: pointer; max-width: 100%;
+  background-repeat: no-repeat; background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 11px) 55%, calc(100% - 7px) 55%; background-size: 4px 4px, 4px 4px; }
+.chip-sel { font: 600 10.5px/1 var(--font-body); letter-spacing: .05em; text-transform: uppercase; padding: 5px 20px 5px 7px; }
+.dot-sel { font: 500 11.5px/1.2 var(--font-body); padding: 2px 19px 2px 6px; align-self: start; }
+.chip-sel.done, .dot-sel.done { background-color: var(--done-soft); color: var(--done); }
+.chip-sel.partial, .dot-sel.partial { background-color: var(--partial-soft); color: var(--partial); }
+.chip-sel.todo, .dot-sel.todo { background-color: var(--todo-soft); color: var(--muted); }
+.wsel { font: 500 11.5px/1 var(--font-mono); color: var(--accent); background-color: var(--accent-soft); padding: 4px 20px 4px 6px; }
+.chip-sel:focus-visible, .dot-sel:focus-visible, .wsel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chip.pending, .chip-sel.pending, .dot-sel.pending, .wsel.pending, .wk.pending, .dot.pending { box-shadow: 0 0 0 2px var(--partial); }
+.pending-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 16px; display: grid; gap: 6px; font-size: 14px; }
+.pending-bar.has { background: var(--partial-soft); border-color: color-mix(in srgb, var(--partial) 45%, var(--line)); }
+.pending-bar p { margin: 0; } .pending-bar ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.pending-bar .note { color: var(--partial); font-weight: 500; }
+.undo { font: 500 12px/1 var(--font-body); color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; margin-left: 6px; cursor: pointer; }
+.undo:hover, .undo:focus-visible { border-color: var(--accent); outline: none; }
+.loose { display: grid; gap: 4px; margin-top: 6px; }
+.muted { color: var(--muted); }
 details.more > summary, details.done-items > summary { cursor: pointer; font: 500 12.5px/1.4 var(--font-body); color: var(--accent); width: max-content; }
 details.more > summary:focus-visible, details.done-items > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 details.more p { margin: 6px 0 0; font-size: 13.5px; color: var(--muted); max-width: 72ch; overflow-wrap: anywhere; }
@@ -426,6 +466,7 @@ footer { color: var(--muted); font-size: 13px; }
 <h1>${esc(name)}</h1>
 ${lede ? `<p class="lede">${inline(lede)}</p>` : ''}
 </header>
+<div id="pending" class="pending-bar" role="status" aria-live="polite" hidden></div>
 <section class="overview" aria-label="Progress">
 <div class="progress"><span class="eyebrow">Progress</span><span class="pct">${pct(total)}%<small>${total.done} of ${all.length} items</small></span>${bar(total)}<div class="counts"><span class="done"><i></i><b>${total.done}</b> done</span><span class="partial"><i></i><b>${total.partial}</b> in progress</span><span class="todo"><i></i><b>${total.todo}</b> not started</span></div></div>
 ${nextHtml}
@@ -437,6 +478,10 @@ ${sectionHtml}
 </div>
 <footer>Generated from <code>${esc(basename(src))}</code>. Items fold away when done; open a card to see its finished work.</footer>
 </main>
+<script type="application/json" id="board-data">${JSON.stringify(BOARD).replace(/</g, '\\u003c')}</script>
+<script>
+${clientCode}
+</script>
 <script>
 (() => {
   const cards = [...document.querySelectorAll('details.milestone')]
@@ -455,22 +500,6 @@ ${sectionHtml}
     only.setAttribute('aria-pressed', String(on))
     document.body.classList.toggle('only-open', on)
   }
-  // Copy a worker prompt (with a fallback for pages where the clipboard API is not allowed).
-  for (const b of document.querySelectorAll('button.copy')) b.addEventListener('click', async () => {
-    const text = b.closest('.prompt').querySelector('pre').textContent
-    let ok = false
-    try { await navigator.clipboard.writeText(text); ok = true } catch {}
-    if (!ok) {
-      const t = document.createElement('textarea')
-      t.value = text
-      document.body.appendChild(t)
-      t.select()
-      try { ok = document.execCommand('copy') } catch {}
-      t.remove()
-    }
-    b.textContent = ok ? 'Copied' : 'Select the text below'
-    setTimeout(() => { b.textContent = 'Copy prompt' }, 1600)
-  })
   for (const a of document.querySelectorAll('nav a, a.next-card')) a.addEventListener('click', () => {
     const d = document.querySelector(a.getAttribute('href'))
     if (d) d.open = true
@@ -480,5 +509,5 @@ ${sectionHtml}
 `
 mkdirSync(dirname(out), { recursive: true })
 writeFileSync(out, html)
-const summary = { out, sections: milestones.length, done: total.done, partial: total.partial, todo: total.todo, percent: pct(total), prompts: openPrompts.length, next: nextItem ? headline(splitParts(nextItem.text).lead).head : null, nextKey: nextItem ? keyOf(nextItem) : null }
+const summary = { out, sections: milestones.length, done: total.done, partial: total.partial, todo: total.todo, percent: pct(total), prompts: openBriefs, next: nextItem ? headline(splitParts(nextItem.text).lead).head : null, nextKey: nextItem ? keyOf(nextItem) : null }
 console.log(JSON.stringify(summary))

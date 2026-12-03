@@ -24,19 +24,47 @@ URL, `local: .agent-lead/checklist.html`, or `declined <date>`). An existing pro
 gets the question once, at the start of the next session. A user who declined is not asked again unless they bring
 it up.
 
-## 1b. Prompts on the page
+## 1b. Workers on the page
 
-With briefs in `.agent-lead/briefs/`, the page also shows the worker prompts (`tools/prompts.mjs`): a **Prompts**
-panel at the top with one card per worker (the prompt to paste now) and a **Waiting** card (tasks no worker can
-start yet, each with the reason: "needs M1-2", "files overlap M1-3a (worker-2)"), and the same prompt inside each
-open task, each with a Copy button. A reported task shows "lead reviews" instead of a prompt; a review round
-replaces the prompt with the round's; a ticked task keeps only who did it. `done` and `ship` rebuild all of it.
-Prompts hold file paths (the home folder is written as `~`): fine on a private page, worth a look before sharing it.
+With briefs in `.agent-lead/briefs/`, the page shows who does what (`tools/prompts.mjs`): a **Workers** panel at the
+top with one card per worker (its task now with the prompt to paste, then the tasks queued after it) and a **Not
+assigned** card (tasks no worker can start yet, each with the reason: "needs M1-2", "files overlap M1-3a
+(worker-2)"). Each open task shows the same prompt with a Copy button. A reported task shows "the lead reviews it"
+instead of a prompt; a review round replaces the prompt with the round's; a ticked task keeps only who did it. `done`
+and `ship` rebuild all of it. Prompts hold file paths (the home folder is written as `~`): fine on a private page,
+worth a look before sharing it.
 
 ## 1c. Task keys
 Every item and part shows its key (`M0-3`, `M0-4a`; `tools/keys.mjs`), the prompts start with `Task <key>.`, and
 each item has the key as its anchor (`…#M0-3`). Use the key whenever you name a task to the user, in briefs and in
 status lines, so everyone means the same task. Keys follow plan order: add new items at the end of a milestone.
+
+## 1d. The owner's board: status and worker menus
+
+Published with the `db` and `user` capabilities (section 3), the page is the owner's board. Each task has a status
+menu (Not started, In progress, Done) and each open brief a worker menu (Automatic or a worker's name). A change is
+saved in the page's own database at once and shows on the page as waiting for the lead, with Undo, until the lead
+applies it. The plan stays the one source of truth: the lead applies the changes, then republishes.
+
+- **Sync** at the start of every session, whenever the user says the board changed, before handing out prompts, and
+  before every ship:
+  1. Artifact `read_db` on the page's URL: `db_op` "list", `collection` "edits", `out_dir` a fresh folder in your
+     scratchpad. No files means nothing changed.
+  2. `node <skill>/tools/board.mjs apply <out_dir>`: status changes go to the plan's markers (`setStatus`), worker
+     changes to `.agent-lead/briefs/.assign.json` (`prompts.mjs --assign` or `--release`), the page is rebuilt. It
+     prints what it set or skipped, then the `write_db` batches.
+  3. Republish the page to the same URL, then delete the handled edits: Artifact `write_db`, `db_op` "batch", the
+     printed `writes` (50 per call). Republish first, so the page never shows a change as undone.
+  4. Commit the plan change with the next ship, or alone (`chore(lead): board sync`) when nothing ships.
+- **What the owner's change means:**
+  - A status set to Done ticks the item or part, like `done.mjs`. The lead still reviews and ships the work: a task
+    the owner ticked without a ship gets a line in `status.md` saying so.
+  - A worker picked for a task is the owner's assignment: it beats the brief's `Worker:` line and automatic
+    assignment. A worker given a second task does it after its first (queued), never instead of it.
+  - "Automatic" gives the task back to `prompts.mjs` (the brief's pin, else the next free worker).
+- `board.mjs show <out_dir>` prints the same without changing anything. Handled edit ids are kept in
+  `.agent-lead/briefs/.board.json`: an edit applied but not yet deleted is never applied twice.
+- Without the capabilities, in local file mode or for a viewer who cannot write, the page is read-only.
 
 ## 2. Build
 
@@ -54,7 +82,8 @@ node <skill>/plan-page.mjs <plan.md> .agent-lead/checklist.html --title "<Projec
   `##` sections whose title matches, for plans that mix milestones with other chapters.
 - The title defaults to the plan's `#` heading and the lede to its first paragraph; give both when those read like
   internal notes.
-- It prints `{ out, sections, done, partial, todo, percent, next }`: use those numbers in your report to the user.
+- It prints `{ out, sections, done, partial, todo, percent, prompts, next, nextKey }`: use those numbers in your report
+  to the user.
 - `checklist.html` is a build output: keep it out of git (`.git/info/exclude`), or commit it if the project's own
   tooling expects it in the repo.
 - A project with its own page script keeps it; prefer pointing that script at `plan-page.mjs` (copy it into the
@@ -62,11 +91,14 @@ node <skill>/plan-page.mjs <plan.md> .agent-lead/checklist.html --title "<Projec
 
 ## 3. Publish and keep it current
 
-- **First publish:** Artifact tool, `file_path` the built page, `icon: "checklist"`, a one-sentence `description`
-  ("<Project>'s implementation checklist: progress, the next item, one card per milestone."). Put the returned URL
-  in LEAD.md section 2 and tell the user it is private until they share it.
+- **First publish:** Artifact tool, `file_path` the built page, `icon: "checklist"`, `capabilities: {db: {}, user: {}}`
+  (the owner's board, section 1d), a one-sentence `description` ("<Project>'s implementation checklist: progress,
+  who does what, one card per milestone."). Put the returned URL in LEAD.md section 2 and tell the user it is
+  private until they share it. Republishes omit `capabilities` (the stored ones carry over); a page first published
+  without them gets them once, on its next republish.
 - **Rebuild** the local file after every checklist change (`done` and `ship` do it). **Republish** to the same URL
-  once per ship (step 7 in SKILL.md); splits, new items and reorders go out with the next ship.
+  once per ship (step 7 in SKILL.md) and after every board sync; splits, new items and reorders go out with the next
+  ship.
 - **Another session or another device published in between** and the publish is refused: the page is generated, so
   read the live version once (Artifact `read`), check that the plan file is the newer source, and publish your
   rebuilt page again. Never hand-edit the published HTML; change the plan and rebuild.
@@ -77,5 +109,6 @@ node <skill>/plan-page.mjs <plan.md> .agent-lead/checklist.html --title "<Projec
 
 ## 4. What the page must stay
 
-Generated, never edited by hand. One source of truth: the plan file. No secrets, internal URLs with tokens, or
-personal data in the plan text it shows, because a shared link exposes it.
+Generated, never edited by hand. One source of truth: the plan file; the owner's board changes reach it through
+`board.mjs`. No secrets, internal URLs with tokens, or personal data in the plan text it shows, because a shared link
+exposes it. Anyone the page is shared with can read the board's database; only people who can edit the page change it.

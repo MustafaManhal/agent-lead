@@ -14,6 +14,9 @@ const repo = fileURLToPath(new URL('..', import.meta.url))
 const skill = join(repo, 'skills/agent-lead')
 const tool = (name) => join(skill, 'tools', `${name}.mjs`)
 const PLAN = `# Demo plan\n\n## Milestones\n\n### M1. Basics\n- [x] Scaffold. \`{easy}\`\n- [ ] Settings screen (#3). \`{hard}\`\n`
+// The page's HTML without its scripts (the embedded board code repeats the markup it renders).
+const visible = (html) => html.replace(/<script[\s\S]*?<\/script>/g, '')
+const boardData = (html) => JSON.parse(/<script type="application\/json" id="board-data">([\s\S]*?)<\/script>/.exec(html)[1])
 
 async function run(cmd, args, opts = {}) {
   try {
@@ -214,10 +217,16 @@ test('prompts follow each brief from ready to reported to round to done, and sho
   const done = await p.node('done', 'Settings screen')
   assert.match(done.out, /2 worker prompt\(s\) open/)
   const page = await readFile(join(p.dir, '.agent-lead/checklist.html'), 'utf8')
-  assert.match(page, /Prompts · 2 open of 3 briefs/)
-  assert.equal(page.match(/class="copy"/g).length, 4) // one per worker card in the panel, one per open task
+  assert.match(page, /Workers · 2 open of 3 briefs/)
+  assert.equal(visible(page).match(/class="copy"/g).length, 4) // one per worker card in the panel, one per open task
   assert.match(page, /<p class="by"><span class="key">M1-2<\/span>worker-1 · <code>01-settings\.md<\/code><\/p>/)
   assert.match(page, /03-sync\.md/)
+  // The board data the page embeds for the owner's menus: every task, every brief with a template for any worker.
+  const board = boardData(page)
+  assert.deepEqual(board.tasks.map((x) => `${x.key}:${x.status}`), ['M1-1:done', 'M1-2:done', 'M1-3:todo', 'M1-4:todo'])
+  assert.deepEqual(board.briefs.map((b) => `${b.brief}:${b.state}:${b.items}`), ['01-settings.md:done:M1-2', '02-export.md:ready:M1-3', '03-sync.md:ready:M1-4'])
+  assert.match(board.briefs[1].template, /^Task M1-3\. You are the worker \(\{\{worker\}\}\)\. .* \{\{where\}\} Never commit\./)
+  assert.match(page, /<span class="st" data-status-of="M1-3"><span class="chip todo">/)
   assert.match((await p.node('prompts')).out, /worker-1: 1 open, 1 done\n  now: M1-4 03-sync\.md/)
   await writeFile(join(p.dir, 'src/x.ts'), 'export const x = 1\n')
   assert.equal((await p.node('ship', 'Export to CSV', 'feat: export')).code, 0)
@@ -251,22 +260,114 @@ test('prompts hand "Worker: any" tasks to free workers by needs, milestone and f
   const json = join(p.dir, '.agent-lead/prompts.json')
   await p.node('prompts', '--json', json)
   const data = JSON.parse(await readFile(json, 'utf8'))
-  assert.deepEqual(data.workers, ['w1', 'w2'])
+  assert.deepEqual(data.workers.map((w) => w.name), ['w1', 'w2'])
+  assert.match(data.workers[0].where, /^Work only in .*\/w1 \(dev server port 4100\)\.$/)
   assert.equal(data.entries.find((e) => e.key === 'M1-3').prompt, null)
   const page = await run('node', [join(skill, 'plan-page.mjs'), join(p.dir, 'docs/06-implementation-plan.md'), join(p.dir, 'page.html'), '--prompts', json])
   assert.equal(page.code, 0, page.out)
   const html = await readFile(join(p.dir, 'page.html'), 'utf8')
-  assert.match(html, /<span class="wk">Waiting<\/span><span class="pst">3 tasks<\/span>/)
+  assert.match(html, /<span class="wk">Not assigned<\/span><span class="pst">3 tasks<\/span>/)
   assert.match(html, /Waits · needs M1-2/)
   // Brand directions is ticked: w1 is free and takes the task that needed it; w2 keeps its task.
   await writeFile(join(p.dir, 'docs/06-implementation-plan.md'), plan.replace('- [ ] Brand directions.', '- [x] Brand directions.'))
   const second = await p.node('prompts')
   assert.match(second.out, /w1: 1 open, 1 done\n  now: M1-3 02-apply\.md — paste this prompt/)
   assert.match(second.out, /w2: 1 open, 0 done\n  now: M1-4 03-components\.md/)
-  // A task can be moved by hand.
-  await p.node('prompts', '--release', 'M1-4')
+  // A task given by hand to a busy worker waits after its current task; moving that task frees the worker.
   await p.node('prompts', '--assign', 'M1-5', 'w2')
+  assert.match((await p.node('prompts', '--worker', 'w2')).out, /now: M1-4 03-components\.md — paste this prompt[\s\S]*queued: M1-5 04-layout\.md/)
+  await p.node('prompts', '--assign', 'M1-4', 'w1')
   assert.match((await p.node('prompts', '--worker', 'w2')).out, /now: M1-5 04-layout\.md — paste this prompt/)
+  assert.match((await p.node('prompts', '--worker', 'w1')).out, /now: M1-3 02-apply\.md[\s\S]*queued: M1-4 03-components\.md/)
+  assert.equal((await p.node('prompts', '--release', 'nope')).code, 2)
+})
+
+test('board apply sets statuses and workers from the owner\'s page edits, once', async (t) => {
+  const p = await project(t)
+  const plan = '# Plan\n\n## Milestones\n\n### M1. Basics\n- [x] Scaffold.\n- [ ] Settings screen. **In order:** [ ] a. form\n  [ ] b. save button\n- [ ] Export to CSV.\n'
+  await writeFile(join(p.dir, 'docs/06-implementation-plan.md'), plan)
+  await writeFile(join(join(p.dir, '.git'), 'agent-lead-workers.json'), JSON.stringify({ workers: [{ name: 'w1', path: join(p.dir, '../w1'), branch: 'w1', port: 4100 }, { name: 'w2', path: join(p.dir, '../w2'), branch: 'w2', port: 4101 }] }))
+  await writeFile(p.brief, '# Task 01: settings\nItem: Settings screen\nWorker: any\n\n## Files\n`src/settings/`\n')
+  await writeFile(join(p.dir, '.agent-lead/briefs/02-export.md'), '# Task 02: export\nItem: Export to CSV\nWorker: any\n\n## Files\n`src/export/`\n')
+  await p.node('prompts')
+  assert.deepEqual(JSON.parse(await readFile(join(p.dir, '.agent-lead/briefs/.assign.json'), 'utf8')), { '01-settings.md': 'w1', '02-export.md': 'w2' })
+  const edits = join(p.dir, 'edits')
+  await mkdir(edits)
+  const edit = (id, body) => writeFile(join(edits, `${id}.json`), JSON.stringify(body))
+  await edit('e1', { field: 'status', key: 'M1-2b', value: 'done', at: 1 })
+  await edit('e2', { field: 'status', key: 'M1-3', value: 'partial', at: 2 })
+  await edit('e3', { field: 'worker', brief: '02-export.md', key: 'M1-3', value: 'w1', at: 3 })
+  await edit('e4', { id: 'e4', data: { field: 'status', key: 'M9-9', value: 'done', at: 4 } })
+  await edit('e5', { field: 'status', key: 'M1-2', value: 'finished', at: 5 })
+  const show = await p.node('board', 'show', edits)
+  assert.equal(show.code, 0, show.out)
+  assert.match(show.out, /would set M1-3 worker → w1/)
+  assert.equal(await readFile(join(p.dir, 'docs/06-implementation-plan.md'), 'utf8'), plan)
+  const r = await p.node('board', 'apply', edits)
+  assert.equal(r.code, 0, r.out)
+  assert.match(r.out, /set  M1-2b status → done/)
+  assert.match(r.out, /set  M1-3 status → partial/)
+  assert.match(r.out, /set  M1-3 \(02-export\.md\) worker → w1/)
+  assert.match(r.out, /skip M9-9 status → "done": no task with that key/)
+  assert.match(r.out, /skip M1-2 status → "finished": status must be todo, partial or done/)
+  assert.match(r.out, /\[\{"op":"delete","collection":"edits","doc_id":"e1"\},.*"doc_id":"e5"\}\]/)
+  const after = await readFile(join(p.dir, 'docs/06-implementation-plan.md'), 'utf8')
+  assert.match(after, /- \[ \] Settings screen\. \*\*In order:\*\* \[ \] a\. form\n  \[x\] b\. save button\n- \[~\] Export to CSV\./)
+  assert.deepEqual(JSON.parse(await readFile(join(p.dir, '.agent-lead/briefs/.assign.json'), 'utf8')), { '01-settings.md': 'w1', '02-export.md': 'w1' })
+  assert.deepEqual(JSON.parse(await readFile(join(p.dir, '.agent-lead/briefs/.board.json'), 'utf8')).applied, ['e1', 'e2', 'e3', 'e4', 'e5'])
+  // The rebuilt page knows the handled edits; w2 is free and w1 does export after settings.
+  const page = await readFile(join(p.dir, '.agent-lead/checklist.html'), 'utf8')
+  assert.deepEqual(boardData(page).applied, ['e1', 'e2', 'e3', 'e4', 'e5'])
+  assert.match((await p.node('prompts', '--worker', 'w1')).out, /now: M1-2 01-settings\.md[\s\S]*queued: M1-3 02-export\.md/)
+  // Edits that were applied but not deleted yet are never applied twice; "" gives a task back to automatic.
+  await writeFile(join(p.dir, 'docs/06-implementation-plan.md'), after.replace('[~] Export', '[ ] Export'))
+  await edit('e6', { field: 'worker', brief: '02-export.md', key: 'M1-3', value: '', at: 6 })
+  const again = await p.node('board', 'apply', edits)
+  assert.match(again.out, /done M1-3 status → "partial": applied before/)
+  assert.match(again.out, /set  M1-3 \(02-export\.md\) worker → automatic/)
+  assert.match(await readFile(join(p.dir, 'docs/06-implementation-plan.md'), 'utf8'), /- \[ \] Export to CSV\./)
+  assert.deepEqual(JSON.parse(await readFile(join(p.dir, '.agent-lead/briefs/.assign.json'), 'utf8')), { '01-settings.md': 'w1', '02-export.md': 'w2' })
+})
+
+test('the board view shows the owner\'s pending edits on top of the published state', async () => {
+  const { boardView } = await import(join(skill, 'board-view.mjs'))
+  const V = boardView()
+  const template = 'Task {{key}}. You are the worker ({{worker}}). {{where}} Never commit.'
+  const data = {
+    next: 'M1-2',
+    workers: [{ name: 'w1', where: 'Work only in ~/w1.' }, { name: 'w2', where: 'Work only in ~/w2.' }],
+    tasks: [{ key: 'M1-1', status: 'done' }, { key: 'M1-2', status: 'todo' }, { key: 'M1-3', status: 'todo' }],
+    briefs: [
+      { brief: '01.md', key: 'M1-2', title: 'Settings', items: ['M1-2'], worker: 'w1', state: 'ready', openState: 'ready', round: 1, now: true, started: false, needs: [], prompt: 'P1 w1', template },
+      { brief: '02.md', key: 'M1-3', title: 'Export', items: ['M1-3'], worker: null, state: 'wait', openState: 'ready', round: 1, now: false, started: false, needs: ['M1-2'], waitFor: 'needs M1-2', prompt: null, template },
+    ],
+    applied: ['old'],
+  }
+  const base = V.resolve(data, [])
+  assert.equal(base.pending.length, 0)
+  assert.deepEqual(base.briefs.map((b) => `${b.brief}:${b.worker}:${b.state}:${b.waitFor}`), ['01.md:w1:ready:null', '02.md:null:wait:needs M1-2'])
+  assert.equal(base.briefs[0].prompt, 'P1 w1')
+  const edits = [
+    { id: 'old', field: 'status', key: 'M1-3', value: 'done', at: 1 },
+    { id: 'a', field: 'status', key: 'M1-2', value: 'done', at: 2 },
+    { id: 'b', field: 'worker', brief: '02.md', key: 'M1-3', value: 'w2', at: 3 },
+    { id: 'c', field: 'worker', brief: '02.md', key: 'M1-3', value: 'w9', at: 4 },
+    { id: 'd', field: 'status', key: 'M1-1', value: 'partial', at: 5 },
+    { id: 'e', field: 'status', key: 'M1-1', value: 'done', at: 6 },
+  ]
+  const v = V.resolve(data, edits)
+  assert.deepEqual(v.pending.map((x) => `${x.id}:${x.from}>${x.value}`), ['status:M1-2:todo>done', 'worker:02.md:null>w2'])
+  assert.deepEqual(v.pending.find((x) => x.field === 'worker').ids, ['b'])
+  assert.equal(v.status.get('M1-3'), 'todo')
+  assert.equal(v.briefs[0].state, 'done')
+  assert.equal(v.briefs[1].state, 'ready')
+  assert.equal(v.briefs[1].prompt, 'Task {{key}}. You are the worker (w2). Work only in ~/w2. Never commit.')
+  const html = V.panelHtml(v, { editable: true, names: ['w1', 'w2'] })
+  assert.match(html, /<span class="wk">w2<\/span><span class="pst">working<\/span>/)
+  assert.match(html, /<select class="wsel pending" data-field="worker" data-brief="02\.md" data-key="M1-3" data-ctl="worker:02\.md:panel"/)
+  assert.match(V.pendingHtml(v, { editable: true }), /2 changes for the lead\./)
+  assert.match(V.statusHtml({ key: 'M1-2', status: 'done', pending: true, editable: true }), /<select class="chip-sel done pending" data-field="status" data-key="M1-2"/)
+  assert.equal(V.statusHtml({ key: 'M1-2', status: 'todo', next: true }), '<span class="chip todo">Next</span>')
 })
 
 test('task keys name every checklist item and part by milestone and position', async () => {
@@ -287,6 +388,18 @@ test('task keys name every checklist item and part by milestone and position', a
   assert.equal(keyFor(keys, 'not in the plan'), null)
   assert.equal(milestoneTag('Sprint 4: polish'), 'S4')
   assert.equal(milestoneTag('Notes'), null)
+})
+
+test('setStatus changes one item or part marker and nothing else', async () => {
+  const { setStatus } = await import(join(skill, 'tools/keys.mjs'))
+  const plan = ['### M0. Foundation', '- [x] Scaffold.', '- [ ] Data layer. **In order:** [x] a. schema [ ] b. seed', '  [ ] c. backups on a second line', '- [~] Deploy.'].join('\n')
+  assert.match(setStatus(plan, 'M0-1', ' '), /^- \[ \] Scaffold\.$/m)
+  assert.match(setStatus(plan, 'M0-2b', 'x'), /\[x\] a\. schema \[x\] b\. seed/)
+  assert.match(setStatus(plan, 'M0-2c', '~'), /^  \[~\] c\. backups/m)
+  assert.match(setStatus(plan, 'M0-2', 'x'), /^- \[x\] Data layer\. \*\*In order:\*\* \[x\] a\. schema \[ \] b\. seed$/m)
+  assert.equal(setStatus(plan, 'M0-3', 'x').split('\n').filter((l, i) => l !== plan.split('\n')[i]).length, 1)
+  assert.equal(setStatus(plan, 'M9-1', 'x'), null)
+  assert.throws(() => setStatus(plan, 'M0-1', 'y'), /mark must be/)
 })
 
 test('the checklist page and the prompts show task keys', async (t) => {
