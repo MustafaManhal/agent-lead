@@ -1,0 +1,777 @@
+#!/usr/bin/env node
+// The hub: one local server per project that the lead, the owner and every worker share. Agents connect over MCP
+// (HTTP at /mcp/<agent>, or `hub.mjs stdio` for CLIs that only speak stdio) to see what everyone is doing, message
+// each other, take short file locks, and wait for instructions. The owner gets a live board at http://127.0.0.1:<port>/
+// with three columns (Not started, In progress, Done) and a bar of workers: drag a task to a column to change its
+// plan marker, drop it on a worker to give it to them (the hub sends the worker its prompt).
+//   node <tools>/hub.mjs start [--port 4747] [--background]   run the hub for the project in this checkout (the lead's)
+//   node <tools>/hub.mjs stop | status                        stop it / show the URL and every agent
+//   node <tools>/hub.mjs stdio [--agent <name>] [--repo <dir>] MCP over stdio for one agent (the name comes from the
+//                                                              checkout when not given: a worker's name, or "lead")
+//   node <tools>/hub.mjs connect [<agent>]                    the MCP settings for each CLI, ready to paste
+//   node <tools>/hub.mjs send <to> <text…> [--as lead]        a message from the command line
+//   node <tools>/hub.mjs release <agent>                      drop every lock an agent holds (land.mjs does this)
+//   node <tools>/hub.mjs install-shim                         ~/.claude/agent-runs/agent-lead-hub (setup.sh runs it)
+// Runtime files live in the repository's shared .git folder, so every worktree finds the same hub:
+// agent-lead-hub.json (port, pid, root) and agent-lead-hub-state.json (agents, messages, locks).
+import { spawn, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import { homedir } from 'node:os'
+import path from 'node:path'
+import readline from 'node:readline'
+import { fileURLToPath } from 'node:url'
+import { Hub, MAX_WAIT_S, RULES, normPath } from './hub-core.mjs'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(path.join(here, '../../../.claude-plugin/plugin.json'), 'utf8')).version
+  } catch {
+    return '0'
+  }
+})()
+const SHIM = path.join(homedir(), '.claude/agent-runs/agent-lead-hub')
+const DEFAULT_PORT = 4747
+
+// ---- Small helpers that need no project ------------------------------------------------------------------------
+
+function opt(args, name, fallback = null) {
+  const i = args.indexOf(name)
+  if (i < 0) return fallback
+  const v = args[i + 1]
+  args.splice(i, 2)
+  return v ?? fallback
+}
+function flag(args, name) {
+  const i = args.indexOf(name)
+  if (i < 0) return false
+  args.splice(i, 1)
+  return true
+}
+const gitIn = (cwd, ...a) => spawnSync('git', a, { cwd, encoding: 'utf8' })
+const real = (p) => {
+  try {
+    return realpathSync(p)
+  } catch {
+    return path.resolve(p)
+  }
+}
+const readJson = (f) => {
+  try {
+    return JSON.parse(readFileSync(f, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+/** The checkout around `dir` and the repository's shared .git folder; null outside a repository. */
+export function repoOf(dir) {
+  const top = gitIn(dir, 'rev-parse', '--show-toplevel')
+  if (top.status !== 0) return null
+  const toplevel = top.stdout.trim()
+  const common = path.resolve(toplevel, gitIn(toplevel, 'rev-parse', '--git-common-dir').stdout.trim())
+  return { toplevel, common }
+}
+
+const runtimeFile = (common) => path.join(common, 'agent-lead-hub.json')
+const stateFile = (common) => path.join(common, 'agent-lead-hub-state.json')
+const workersOf = (common) => readJson(path.join(common, 'agent-lead-workers.json'))?.workers ?? []
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** The running hub for a repository: { port, pid, root } or null. */
+export function runningHub(common) {
+  const r = readJson(runtimeFile(common))
+  return r && alive(r.pid) ? r : null
+}
+
+/** Who an agent in `toplevel` is: a registered worker's name, "lead" in the hub's own checkout, else the folder name. */
+export function agentFor(toplevel, common, hubRoot = null) {
+  const me = real(toplevel)
+  const w = workersOf(common).find((x) => real(x.path) === me)
+  if (w) return w.name
+  const root = hubRoot ?? readJson(runtimeFile(common))?.root ?? readJson(stateFile(common))?.root
+  if (root && real(root) === me) return 'lead'
+  return path.basename(toplevel).replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 40) || 'agent'
+}
+
+// ---- MCP tools -------------------------------------------------------------------------------------------------
+
+const str = (description) => ({ type: 'string', description })
+const strs = (description) => ({ type: 'array', items: { type: 'string' }, description })
+const num = (description) => ({ type: 'number', description })
+const obj = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
+const READ = { readOnlyHint: true, openWorldHint: false }
+
+export const TOOLS = [
+  { name: 'hub_whoami', description: 'Your name, role, checkout and dev-server port on the hub, the hub rules, and your current task.', inputSchema: obj(), annotations: READ },
+  {
+    name: 'hub_status',
+    description: 'Tell everyone what you are doing now. Call it when you start a task, at each new step, and when you finish (state "idle" or "reported").',
+    inputSchema: obj({
+      doing: str('One line: what you are doing right now.'),
+      task: str('The task key you are on (for example "M3-2"), or "" for none.'),
+      files: strs('Repo-relative files you are working in.'),
+      state: { type: 'string', enum: ['working', 'idle', 'blocked', 'reported'], description: 'Defaults to working when "doing" is set.' },
+    }),
+  },
+  { name: 'hub_agents', description: 'Every agent: role, online or not, state, task, what it is doing, the files it holds locked and the files its checkout has changed that are not landed yet.', inputSchema: obj(), annotations: READ },
+  {
+    name: 'hub_send',
+    description: 'Send a message to one agent ("lead", "owner", "worker-2", …) or to "all". Use kind "instruction" for work to do, "question" when you need an answer.',
+    inputSchema: obj({ to: str('Agent name, "lead", "owner" or "all".'), text: str('The message.'), kind: { type: 'string', enum: ['message', 'instruction', 'question', 'answer', 'report', 'info'] }, task: str('Task key it is about, if any.') }, ['to', 'text']),
+  },
+  {
+    name: 'hub_inbox',
+    description: `Your unread messages (instructions, answers, notices), marked read. With wait_seconds (up to ${MAX_WAIT_S}) it waits for the next message when there is none: call it again and again while you wait for an instruction.`,
+    inputSchema: obj({ wait_seconds: num(`0 to ${MAX_WAIT_S}; 0 returns at once.`) }),
+  },
+  {
+    name: 'hub_lock',
+    description: 'Lock repo-relative files (a folder ends with "/") before you edit them. All or none: if another agent holds one, it waits up to wait_seconds for the release, then gives them to you. Release with hub_unlock as soon as your edit is written.',
+    inputSchema: obj({
+      paths: strs('Repo-relative paths, for example ["packages/i18n/messages/en.json"].'),
+      reason: str('Short reason others will see.'),
+      wait_seconds: num(`How long to wait for another agent's lock, 0 to ${MAX_WAIT_S}. Default 20.`),
+      minutes: num('Lock lifetime if you forget to unlock, 1 to 120. Default 10.'),
+    }, ['paths']),
+  },
+  { name: 'hub_unlock', description: 'Release your locks: the given paths, or all of them when paths is empty.', inputSchema: obj({ paths: strs('Paths to release; empty releases all your locks.') }) },
+  { name: 'hub_locks', description: 'Every lock on the hub: path, holder, reason, seconds left.', inputSchema: obj(), annotations: READ },
+  {
+    name: 'hub_board',
+    description: 'The task board from the plan: Not started, In progress and Done, with each task\'s worker, brief and state. Workers see their own prompt.',
+    inputSchema: obj({ status: { type: 'string', enum: ['todo', 'partial', 'done'] }, milestone: str('Milestone tag, for example "M5".') }),
+    annotations: READ,
+  },
+  { name: 'hub_history', description: 'The last messages on the hub, or those to and from one agent.', inputSchema: obj({ agent: str('Only this agent\'s messages.'), limit: num('How many, up to 200. Default 30.') }), annotations: READ },
+  {
+    name: 'hub_report',
+    description: 'You finished a task or a review round: tells the lead (with your summary) and sets you to "reported". Write the report file first.',
+    inputSchema: obj({ summary: str('Two or three lines: what is done, what is left, anything the lead must look at.'), task: str('Task key.') }, ['summary']),
+  },
+  {
+    name: 'hub_assign',
+    description: 'Lead only. Give a task to a worker: records it and sends the worker its prompt as an instruction. worker "" takes it back.',
+    inputSchema: obj({ task: str('Task key ("M5-2") or brief file ("35-request-detail.md").'), worker: str('Worker name, or "" to unassign.'), note: str('Extra text sent with the prompt.') }, ['task', 'worker']),
+  },
+  {
+    name: 'hub_move',
+    description: 'Lead only. Set a task\'s status in the plan: todo (Not started), partial (In progress) or done.',
+    inputSchema: obj({ task: str('Task key.'), status: { type: 'string', enum: ['todo', 'partial', 'done'] } }, ['task', 'status']),
+  },
+]
+
+// ---- The server ------------------------------------------------------------------------------------------------
+
+async function startServer(args) {
+  const portArg = opt(args, '--port')
+  const rootArg = opt(args, '--root')
+  if (rootArg) process.chdir(rootArg)
+  const repo = repoOf(process.cwd())
+  if (!repo) throw new Error('not inside a git repository: run the hub in the lead checkout')
+  const existing = runningHub(repo.common)
+  if (existing) {
+    console.log(`hub already running: http://127.0.0.1:${existing.port}/ (pid ${existing.pid}, root ${existing.root})`)
+    return null
+  }
+  process.chdir(repo.toplevel)
+  const lib = await import('./lib.mjs')
+  const keys = await import('./keys.mjs')
+  const { config, abs, toolsDir, run } = lib
+  const root = repo.toplevel
+  const common = repo.common
+
+  const hub = new Hub(readJson(stateFile(common)) ?? {})
+  hub.root = root
+  let saveTimer = null
+  const save = () => {
+    clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => {
+      const tmp = `${stateFile(common)}.tmp`
+      writeFileSync(tmp, JSON.stringify(hub))
+      renameSync(tmp, stateFile(common))
+    }, 250)
+  }
+  hub.listeners.add(save)
+
+  // ---- The board, from the plan and the briefs ----
+  let board = { at: 0, sig: '', data: null }
+  const signature = () => {
+    const files = [config.plan && abs(config.plan), abs('.agent-lead/briefs'), abs('.agent-lead/briefs/.assign.json')].filter(Boolean)
+    return files.map((f) => (existsSync(f) ? statSync(f).mtimeMs : 0)).join('|')
+  }
+  function computeBoard(force = false) {
+    const sig = signature()
+    if (!force && board.data && board.sig === sig && Date.now() - board.at < 60_000) return board.data
+    if (!config.plan || !existsSync(abs(config.plan))) return (board = { at: Date.now(), sig, data: { tasks: [], milestones: [], workers: [] } }).data
+    const promptsFile = abs('.agent-lead/prompts.json')
+    run('node', [path.join(toolsDir, 'prompts.mjs'), '--json', promptsFile])
+    const prompts = readJson(promptsFile) ?? { entries: [], workers: [] }
+    const text = readFileSync(abs(config.plan), 'utf8')
+    const rows = text.split('\n')
+    // Only the plan sections the checklist page shows (config page.sections, a regex on "## " headings).
+    const sectionRe = config.page?.sections ? new RegExp(config.page.sections) : null
+    const inSection = []
+    let section = ''
+    const milestones = []
+    const seen = new Set()
+    rows.forEach((line, n) => {
+      const h2 = /^##\s+(.*)$/.exec(line)
+      if (h2) section = h2[1]
+      inSection[n] = !sectionRe || sectionRe.test(section)
+      const h = /^#{2,3}\s+(.*)$/.exec(line)
+      const t = h && keys.milestoneTag(h[1])
+      if (t && !seen.has(t) && inSection[n]) {
+        seen.add(t)
+        const m = keys.MILESTONE.exec(h[1])
+        milestones.push({ tag: t, title: (m ? m[3] : h[1]).replace(/\s*\([^)]*\)\s*$/, '').trim() })
+      }
+    })
+    const byKey = new Map()
+    for (const e of prompts.entries ?? []) if (e.key) (byKey.get(e.key) ?? byKey.set(e.key, []).get(e.key)).push(e)
+    const where = Object.fromEntries((prompts.workers ?? []).map((w) => [w.name, w.where]))
+    const rank = { report: 3, round: 2, ready: 1 }
+    const tasks = keys.planKeys(text).filter((i) => i.depth === 0 && inSection[i.line]).map((i) => {
+      const mark = /^\s*- \[(x|~| )\]/.exec(rows[i.line])?.[1] ?? ' '
+      const status = mark === 'x' ? 'done' : mark === '~' ? 'partial' : 'todo'
+      const entries = byKey.get(i.key) ?? []
+      // The brief being worked on wins over one still waiting for it (26a before 26, 47a before 47).
+      const open = entries.filter((e) => e.state !== 'done').sort((a, b) => (rank[b.state] ?? 0) - (rank[a.state] ?? 0) || Number(Boolean(b.worker)) - Number(Boolean(a.worker)))[0] ?? null
+      const last = open ?? entries[entries.length - 1] ?? null
+      const size = /`\{(easy|hard)\}`/.exec(i.text)?.[1] ?? null
+      const clean = keys.itemParts(i.text).lead.replace(/\s*`\{(easy|hard)\}`/g, '').trim()
+      return {
+        key: i.key,
+        milestone: keys.tagOf(i.key),
+        title: clean.replace(/\s*\((FR|NFR|D|R)-[^)]*\)\.?$/, '').split(/:\s/)[0].replace(/[.:]$/, '').slice(0, 90),
+        text: clean,
+        status,
+        size,
+        brief: last?.brief ?? null,
+        briefState: open ? open.state : entries.length ? 'done' : null,
+        round: last?.round ?? null,
+        worker: last?.worker ?? null,
+        needs: open?.needs ?? [],
+        template: open?.template ?? null,
+        wanted: hub.wanted[i.key] ?? null,
+      }
+    })
+    const workers = [...new Map([...workersOf(common).map((w) => [w.name, { name: w.name, path: w.path, port: w.port, branch: w.branch }])]).values()]
+    const used = new Set(tasks.map((t) => t.milestone))
+    board = { at: Date.now(), sig, data: { tasks, milestones: milestones.filter((m) => used.has(m.tag)), workers, where } }
+    return board.data
+  }
+  const promptFor = (task, worker) => {
+    const b = computeBoard()
+    if (!task?.template || !worker) return null
+    return task.template.replaceAll('{{worker}}', worker).replaceAll('{{where}}', b.where?.[worker] ?? '')
+  }
+  const findTask = (ref) => {
+    const b = computeBoard()
+    return b.tasks.find((t) => t.key === ref || t.brief === ref) ?? null
+  }
+
+  // ---- Changed files per checkout (not landed), so agents see overlaps before they collide ----
+  const changedCache = new Map()
+  const leadBranch = () => gitIn(root, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim()
+  function changedFiles(dir) {
+    if (!dir || !existsSync(dir)) return []
+    const c = changedCache.get(dir)
+    if (c && Date.now() - c.at < 15_000) return c.files
+    const files = new Set()
+    for (const line of gitIn(dir, 'status', '--porcelain', '-uall').stdout.split('\n')) {
+      const p = line.slice(3).trim()
+      if (p) files.add(p.includes(' -> ') ? p.split(' -> ')[1] : p)
+    }
+    const base = leadBranch()
+    if (base && real(dir) !== real(root)) for (const p of gitIn(dir, 'diff', '--name-only', `${base}...HEAD`).stdout.split('\n')) if (p.trim()) files.add(p.trim())
+    const list = [...files].filter((p) => !p.startsWith('.agent-lead/')).slice(0, 300)
+    changedCache.set(dir, { at: Date.now(), files: list })
+    return list
+  }
+  const registryInfo = (name) => workersOf(common).find((w) => w.name === name)
+  const agentView = () =>
+    hub.list().map((a) => {
+      const w = registryInfo(a.name)
+      const dir = a.checkout ?? w?.path ?? (a.role === 'lead' ? root : null)
+      return { ...a, checkout: dir, port: a.port ?? w?.port ?? null, changed: a.role === 'owner' ? [] : changedFiles(dir) }
+    })
+  const touch = (name) => {
+    const w = registryInfo(name)
+    return hub.touch(name, w ? { checkout: w.path, port: w.port } : name === 'lead' ? { checkout: root } : {})
+  }
+  for (const w of workersOf(common)) if (!hub.agents[w.name]) hub.touch(w.name, { checkout: w.path, port: w.port }).lastSeen = null
+  if (!hub.agents.lead) hub.touch('lead', { checkout: root }).lastSeen = null
+
+  // ---- Owner and lead actions on the board ----
+  function moveTask(by, ref, status) {
+    const t = findTask(ref)
+    if (!t) throw new Error(`no task ${ref} in the plan`)
+    if (!['todo', 'partial', 'done'].includes(status)) throw new Error('status must be todo, partial or done')
+    const file = abs(config.plan)
+    const next = keys.setStatus(readFileSync(file, 'utf8'), t.key, keys.MARKS[status])
+    if (next == null) throw new Error(`marker for ${t.key} not found`)
+    writeFileSync(file, next)
+    computeBoard(true)
+    if (by !== 'lead') hub.send(by, { to: 'lead', kind: 'info', task: t.key, text: `${by} moved ${t.key} "${t.title}" to ${status === 'todo' ? 'Not started' : status === 'partial' ? 'In progress' : 'Done'} (plan marker changed; commit it with the next ship).` })
+    hub.changed()
+    return { key: t.key, status }
+  }
+  function assignTask(by, ref, worker, note = '') {
+    const t = findTask(ref)
+    if (!t) throw new Error(`no task ${ref} in the plan`)
+    const name = (worker ?? '').trim()
+    if (name && !registryInfo(name) && hub.agents[name]?.role !== 'worker') throw new Error(`no worker named ${name}: add it first`)
+    const prompts = path.join(toolsDir, 'prompts.mjs')
+    if (!name) {
+      if (t.brief) run('node', [prompts, '--release', t.brief])
+      delete hub.wanted[t.key]
+      computeBoard(true)
+      hub.changed()
+      return { key: t.key, worker: null }
+    }
+    if (!t.brief || t.briefState === 'done' || !t.template) {
+      hub.wanted[t.key] = name
+      hub.send(by, { to: 'lead', kind: 'instruction', task: t.key, text: `${by === 'lead' ? 'Assign' : `The owner wants ${name} on`} ${t.key} "${t.title}". It has no open brief yet: write the brief (Worker: ${name}), then hub_assign ${t.key} to ${name}.` })
+      return { key: t.key, worker: name, waitingForBrief: true }
+    }
+    const r = run('node', [prompts, '--assign', t.brief, name])
+    if (r.status !== 0) throw new Error(r.out.trim().split('\n').pop())
+    delete hub.wanted[t.key]
+    computeBoard(true)
+    const fresh = findTask(t.key)
+    const prompt = promptFor(fresh, name)
+    hub.send(by, { to: name, kind: 'instruction', task: t.key, text: `${prompt}${note ? `\n\n${note}` : ''}\n\nWhen you start: hub_status with task "${t.key}". When done: the report, then hub_report.` })
+    if (by !== 'lead') hub.send(by, { to: 'lead', kind: 'info', task: t.key, text: `${by} gave ${t.key} "${t.title}" to ${name}; the hub sent ${name} the prompt.` })
+    hub.changed()
+    return { key: t.key, worker: name, brief: t.brief, sent: true }
+  }
+  const adding = new Set()
+  function addWorker(by, name) {
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(name ?? '')) throw new Error('a worker name is letters, digits, - and _')
+    if (registryInfo(name)) throw new Error(`${name} already exists`)
+    if (adding.has(name)) return { name, started: false }
+    adding.add(name)
+    const child = spawn(process.execPath, [path.join(toolsDir, 'worker.mjs'), 'add', name], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = ''
+    child.stdout.on('data', (d) => (out += d))
+    child.stderr.on('data', (d) => (out += d))
+    child.on('close', (code) => {
+      adding.delete(name)
+      const w = registryInfo(name)
+      if (w) hub.touch(name, { checkout: w.path, port: w.port }).lastSeen = null
+      computeBoard(true)
+      hub.send('hub', { to: by, kind: 'info', text: code === 0 ? `${name} is ready: ${out.trim().split('\n').slice(-3).join(' · ')}` : `Adding ${name} failed: ${out.trim().split('\n').pop()}` })
+      if (by !== 'lead') hub.send('hub', { to: 'lead', kind: 'info', text: `The owner added worker ${name}${code === 0 ? '' : ' (failed)'}.` })
+    })
+    return { name, started: true }
+  }
+
+  // ---- MCP ----
+  const ok = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 1) }] })
+  const fail = (text) => ({ content: [{ type: 'text', text }], isError: true })
+  async function callTool(agent, name, a = {}, signal) {
+    const me = touch(agent)
+    const lead = me.role === 'lead'
+    switch (name) {
+      case 'hub_whoami': {
+        const w = registryInfo(agent)
+        const mine = computeBoard().tasks.filter((t) => t.worker === agent && t.briefState && t.briefState !== 'done')
+        return ok({ agent, role: me.role, checkout: me.checkout ?? w?.path ?? null, devPort: w?.port ?? null, hub: `http://127.0.0.1:${server.address().port}/`, myTasks: mine.map((t) => ({ key: t.key, title: t.title, brief: t.brief, round: t.round, prompt: promptFor(t, agent) })), rules: RULES })
+      }
+      case 'hub_status': {
+        const a2 = hub.setStatus(agent, a)
+        // An agent that starts a task moves it to In progress on the board.
+        if (a.task && (a.state ?? 'working') === 'working') {
+          const t = findTask(a.task)
+          if (t && t.status === 'todo') moveTask('lead', t.key, 'partial')
+        }
+        return ok({ saved: true, state: a2.state, task: a2.task })
+      }
+      case 'hub_agents':
+        return ok(agentView().map(({ name, role, online, state, task, doing, locks, changed, unread, port }) => ({ name, role, online, state, task, doing, locks, changedNotLanded: changed.slice(0, 40), changedCount: changed.length, unread, port })))
+      case 'hub_send': {
+        if (a.to !== 'all' && a.to !== 'lead' && a.to !== 'owner' && !hub.agents[a.to] && !registryInfo(a.to)) return fail(`no agent named ${a.to}; hub_agents lists them`)
+        const m = hub.send(agent, a)
+        return ok({ sent: m.id, to: m.to })
+      }
+      case 'hub_inbox': {
+        const list = await hub.inbox(agent, Number(a.wait_seconds) || 0, signal)
+        if (!list.length) return ok(`No messages${a.wait_seconds ? ` (waited ${Math.min(Number(a.wait_seconds), MAX_WAIT_S)} s)` : ''}. ${me.role === 'worker' && me.state !== 'working' ? `Waiting for an instruction: call hub_inbox with wait_seconds ${MAX_WAIT_S - 5} again.` : ''}`.trim())
+        return ok(list.map((m) => ({ from: m.from, kind: m.kind, task: m.task, at: new Date(m.at).toISOString(), text: m.text })))
+      }
+      case 'hub_lock': {
+        const r = await hub.lock(agent, { paths: a.paths, reason: a.reason, waitS: a.wait_seconds ?? 20, minutes: a.minutes }, signal)
+        const others = agentView().filter((x) => x.name !== agent && x.role !== 'owner')
+        const alsoChanged = []
+        for (const x of others) for (const p of r.paths) if (x.changed.some((c) => c === p || (p.endsWith('/') && c.startsWith(p)))) alsoChanged.push({ agent: x.name, path: p })
+        if (!r.granted) return ok({ ...r, next: 'Still held. Work on something else, call hub_lock again, or hub_send the holder.' })
+        return ok({ ...r, ...(alsoChanged.length ? { alsoChangedBy: alsoChanged, note: 'These files are also changed (not landed yet) in another checkout: keep your edit small and tell that agent or the lead.' } : {}), next: 'Edit now, then hub_unlock these paths.' })
+      }
+      case 'hub_unlock':
+        return ok({ released: hub.unlock(agent, a.paths ?? null) })
+      case 'hub_locks':
+        hub.reap()
+        return ok(Object.values(hub.locks).map((l) => ({ path: l.path, holder: l.holder, reason: l.reason, expiresInS: Math.round((l.until - Date.now()) / 1000) })))
+      case 'hub_board': {
+        const b = computeBoard()
+        const tasks = b.tasks.filter((t) => (!a.status || t.status === a.status) && (!a.milestone || t.milestone === a.milestone))
+        return ok(tasks.map(({ template, text, ...t }) => ({ ...t, ...(t.worker === agent || lead ? { prompt: promptFor({ template }, t.worker ?? agent) } : {}) })))
+      }
+      case 'hub_history':
+        return ok(hub.history({ name: a.agent ?? null, limit: Math.min(Number(a.limit) || 30, 200) }).map(({ readBy, ...m }) => ({ ...m, at: new Date(m.at).toISOString() })))
+      case 'hub_report': {
+        hub.setStatus(agent, { state: 'reported', doing: `reported${a.task ? ` ${a.task}` : ''}`, task: a.task ?? me.task })
+        hub.send(agent, { to: 'lead', kind: 'report', task: a.task ?? me.task, text: a.summary })
+        hub.unlock(agent)
+        return ok({ told: 'lead', next: `Wait for the next instruction: hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, repeated until one arrives.` })
+      }
+      case 'hub_assign':
+        if (!lead) return fail('only the lead assigns tasks; ask with hub_send to "lead"')
+        return ok(assignTask(agent, a.task, a.worker, a.note))
+      case 'hub_move':
+        if (!lead) return fail('only the lead moves tasks; ask with hub_send to "lead"')
+        return ok(moveTask(agent, a.task, a.status))
+      default:
+        return fail(`unknown tool ${name}`)
+    }
+  }
+
+  const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05']
+  async function rpc(agent, msg, signal) {
+    const { id, method, params } = msg ?? {}
+    const reply = (result) => ({ jsonrpc: '2.0', id, result })
+    const error = (code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } })
+    if (!method) return error(-32600, 'invalid request')
+    if (method.startsWith('notifications/')) return null
+    try {
+      switch (method) {
+        case 'initialize':
+          touch(agent)
+          hub.changed()
+          return reply({ protocolVersion: PROTOCOLS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOLS[0], capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'agent-lead-hub', version: VERSION }, instructions: `${RULES}\n\nYou are "${agent}".` })
+        case 'ping':
+          return reply({})
+        case 'tools/list':
+          return reply({ tools: TOOLS })
+        case 'tools/call':
+          if (!TOOLS.some((t) => t.name === params?.name)) return error(-32602, `unknown tool ${params?.name}`)
+          try {
+            return reply(await callTool(agent, params.name, params.arguments ?? {}, signal))
+          } catch (e) {
+            return reply(fail(String(e.message ?? e)))
+          }
+        default:
+          return error(-32601, `method not found: ${method}`)
+      }
+    } catch (e) {
+      return error(-32603, String(e.message ?? e))
+    }
+  }
+
+  // ---- HTTP ----
+  const boardHtml = path.join(here, '..', 'hub-board.html')
+  const sse = new Set()
+  hub.listeners.add((v) => {
+    for (const res of sse) res.write(`data: ${v}\n\n`)
+  })
+  const body = (req) =>
+    new Promise((resolve, reject) => {
+      let data = ''
+      req.on('data', (c) => {
+        data += c
+        if (data.length > 2_000_000) reject(new Error('too large'))
+      })
+      req.on('end', () => resolve(data))
+      req.on('error', reject)
+    })
+  const send = (res, code, value, type = 'application/json') => {
+    res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' })
+    res.end(type === 'application/json' ? JSON.stringify(value) : value)
+  }
+  const statePayload = () => ({
+    version: hub.version,
+    project: path.basename(path.basename(common) === '.git' ? path.dirname(common) : root),
+    root,
+    board: (({ where, ...b }) => ({ ...b, tasks: b.tasks.map(({ template, ...t }) => ({ ...t, prompt: t.worker && template ? promptFor({ template }, t.worker) : null })) }))(computeBoard()),
+    agents: agentView(),
+    locks: Object.values(hub.locks),
+    messages: hub.history({ limit: 120 }).map(({ readBy, ...m }) => ({ ...m, read: readBy })),
+    adding: [...adding],
+  })
+
+  let server
+  const handler = async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1')
+    const port = server.address().port
+    // Only this machine: reject other Host names (DNS rebinding) and cross-site browser requests.
+    const host = (req.headers.host ?? '').toLowerCase()
+    if (![`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`].includes(host)) return send(res, 403, { error: 'host not allowed' })
+    const origin = req.headers.origin
+    if (origin && !['http://127.0.0.1', 'http://localhost', 'http://[::1]'].map((o) => `${o}:${port}`).includes(origin)) return send(res, 403, { error: 'origin not allowed' })
+    const ac = new AbortController()
+    res.on('close', () => ac.abort())
+    try {
+      if (url.pathname.startsWith('/mcp')) {
+        const agent = decodeURIComponent(url.pathname.split('/')[2] ?? url.searchParams.get('agent') ?? '').trim()
+        if (!/^[A-Za-z0-9_-]{1,40}$/.test(agent)) return send(res, 400, { error: 'connect to /mcp/<agent>, for example /mcp/worker-1' })
+        if (req.method === 'GET') return send(res, 405, { error: 'this hub answers POST only' })
+        if (req.method === 'DELETE') return send(res, 200, {})
+        if (req.method !== 'POST') return send(res, 405, { error: 'POST only' })
+        const parsed = JSON.parse((await body(req)) || 'null')
+        if (Array.isArray(parsed)) {
+          const out = (await Promise.all(parsed.map((m) => rpc(agent, m, ac.signal)))).filter(Boolean)
+          return out.length ? send(res, 200, out) : (res.writeHead(202), res.end())
+        }
+        const out = await rpc(agent, parsed, ac.signal)
+        if (!out) return res.writeHead(202), res.end()
+        return send(res, 200, out)
+      }
+      if (url.pathname === '/' && req.method === 'GET') return send(res, 200, readFileSync(boardHtml, 'utf8'), 'text/html; charset=utf-8')
+      if (url.pathname === '/health') return send(res, 200, { ok: true, version: VERSION, root })
+      if (url.pathname === '/api/state') return send(res, 200, statePayload())
+      if (url.pathname === '/api/events') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' })
+        res.write(`data: ${hub.version}\n\n`)
+        sse.add(res)
+        const beat = setInterval(() => res.write(': beat\n\n'), 25_000)
+        res.on('close', () => {
+          clearInterval(beat)
+          sse.delete(res)
+        })
+        return
+      }
+      const named = (n) => (/^[A-Za-z0-9_-]{1,40}$/.test(n ?? '') ? n : null)
+      if (url.pathname === '/api/check') {
+        const agent = named(url.searchParams.get('agent'))
+        if (!agent) return send(res, 400, { error: 'agent?' })
+        touch(agent)
+        return send(res, 200, hub.check(agent, url.searchParams.get('path') ?? ''))
+      }
+      if (url.pathname === '/api/unread') {
+        const agent = named(url.searchParams.get('agent'))
+        if (!agent) return send(res, 400, { error: 'agent?' })
+        touch(agent)
+        const list = hub.unread(agent)
+        const last = list[list.length - 1]
+        return send(res, 200, { count: list.length, last: last ? { from: last.from, kind: last.kind, text: last.text.slice(0, 160) } : null })
+      }
+      if (req.method !== 'POST') return send(res, 404, { error: 'not found' })
+      const input = JSON.parse((await body(req)) || '{}')
+      const by = input.as === 'lead' ? 'lead' : 'owner'
+      if (url.pathname === '/api/move') return send(res, 200, moveTask(by, input.key, input.status))
+      if (url.pathname === '/api/assign') return send(res, 200, assignTask(by, input.key, input.worker ?? '', input.note ?? ''))
+      if (url.pathname === '/api/add-worker') return send(res, 200, addWorker(by, input.name))
+      if (url.pathname === '/api/send') {
+        if (input.to !== 'all' && !hub.agents[input.to] && !registryInfo(input.to)) throw new Error(`no agent named ${input.to}`)
+        return send(res, 200, { id: hub.send(by, { to: input.to, text: input.text, kind: input.kind ?? 'instruction' }).id })
+      }
+      if (url.pathname === '/api/release') {
+        if (!named(input.agent)) throw new Error('agent?')
+        return send(res, 200, { released: hub.unlock(input.agent, null) })
+      }
+      if (url.pathname === '/api/unlock') return send(res, 200, { released: hub.unlock(by, [input.path], { force: true }) })
+      return send(res, 404, { error: 'not found' })
+    } catch (e) {
+      if (!res.headersSent) send(res, 400, { error: String(e.message ?? e) })
+    }
+  }
+
+  server = http.createServer(handler)
+  server.requestTimeout = 0
+  server.headersTimeout = 30_000
+  const want = Number(portArg ?? readJson(path.join(root, '.agent-lead/config.json'))?.hub?.port ?? DEFAULT_PORT)
+  const port = await new Promise((resolve, reject) => {
+    let p = want
+    const tryPort = () => {
+      server.once('error', (e) => {
+        if (e.code === 'EADDRINUSE' && p < want + 20) {
+          p++
+          tryPort()
+        } else reject(e)
+      })
+      server.listen(p, '127.0.0.1', () => resolve(server.address().port))
+    }
+    tryPort()
+  })
+  writeFileSync(runtimeFile(common), JSON.stringify({ port, pid: process.pid, root, startedAt: new Date().toISOString(), version: VERSION }, null, 1))
+  save()
+  setInterval(() => hub.reap(), 15_000).unref()
+  const stop = () => {
+    try {
+      if (readJson(runtimeFile(common))?.pid === process.pid) writeFileSync(runtimeFile(common), JSON.stringify({ stopped: true, root }))
+    } catch {}
+    writeFileSync(stateFile(common), JSON.stringify(hub))
+    process.exit(0)
+  }
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+  console.log(`agent-lead hub ${VERSION}: http://127.0.0.1:${port}/  (project ${path.basename(root)}, MCP at /mcp/<agent>)`)
+  return { server, hub, port }
+}
+
+// ---- stdio bridge: MCP over stdin/stdout for one agent, forwarding tool calls to the hub -----------------------
+
+async function stdio(args) {
+  const repoDir = opt(args, '--repo', process.cwd())
+  const named = opt(args, '--agent', process.env.AGENT_LEAD_AGENT ?? null)
+  const repo = repoOf(repoDir)
+  const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`)
+  const agent = () => named ?? (repo ? agentFor(repo.toplevel, repo.common) : 'agent')
+  async function hubPort() {
+    if (!repo) return null
+    let r = runningHub(repo.common)
+    if (r) return r.port
+    // Start the hub where it ran last (the lead's checkout) when nobody has.
+    const last = readJson(stateFile(repo.common))?.root ?? readJson(runtimeFile(repo.common))?.root
+    if (!last || !existsSync(last)) return null
+    const log = openSync(path.join(repo.common, 'agent-lead-hub.log'), 'a')
+    spawn(process.execPath, [fileURLToPath(import.meta.url), 'start', '--root', last], { detached: true, stdio: ['ignore', log, log] }).unref()
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r2) => setTimeout(r2, 100))
+      r = runningHub(repo.common)
+      if (r) return r.port
+    }
+    return null
+  }
+  async function forward(msg) {
+    const port = await hubPort()
+    if (!port) throw new Error('hub not running')
+    const res = await fetch(`http://127.0.0.1:${port}/mcp/${encodeURIComponent(agent())}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(msg) })
+    if (res.status === 202) return null
+    return res.json()
+  }
+  const rl = readline.createInterface({ input: process.stdin })
+  rl.on('line', async (line) => {
+    if (!line.trim()) return
+    let msg
+    try {
+      msg = JSON.parse(line)
+    } catch {
+      return out({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } })
+    }
+    const { id, method, params } = msg
+    if (!method || method.startsWith('notifications/')) return
+    // Answer the handshake here so the CLI connects even while the hub is down; tool calls go to the hub.
+    if (method === 'initialize') {
+      forward(msg).catch(() => {})
+      return out({ jsonrpc: '2.0', id, result: { protocolVersion: ['2025-06-18', '2025-03-26', '2024-11-05'].includes(params?.protocolVersion) ? params.protocolVersion : '2025-06-18', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'agent-lead-hub', version: VERSION }, instructions: `${RULES}\n\nYou are "${agent()}".` } })
+    }
+    if (method === 'tools/list') return out({ jsonrpc: '2.0', id, result: { tools: TOOLS } })
+    if (method === 'ping') return out({ jsonrpc: '2.0', id, result: {} })
+    try {
+      const r = await forward(msg)
+      if (r) out(r)
+    } catch {
+      out(method === 'tools/call'
+        ? { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'The agent-lead hub is not running. Ask the lead (or the owner) to start it in the lead checkout: node <agent-lead tools>/hub.mjs start --background' }] } }
+        : { jsonrpc: '2.0', id, error: { code: -32000, message: 'hub not running' } })
+    }
+  })
+}
+
+// ---- Commands --------------------------------------------------------------------------------------------------
+
+function commandLine() {
+  return existsSync(SHIM) ? `"${SHIM}"` : `node "${fileURLToPath(import.meta.url)}"`
+}
+
+async function main() {
+  const args = process.argv.slice(2)
+  const cmd = args.shift()
+  if (cmd === 'start') {
+    if (flag(args, '--background')) {
+      const repo = repoOf(opt(args, '--root', process.cwd()))
+      if (!repo) throw new Error('not inside a git repository')
+      const r0 = runningHub(repo.common)
+      if (r0) return console.log(`hub already running: http://127.0.0.1:${r0.port}/`)
+      const log = openSync(path.join(repo.common, 'agent-lead-hub.log'), 'a')
+      spawn(process.execPath, [fileURLToPath(import.meta.url), 'start', '--root', repo.toplevel, ...args], { detached: true, stdio: ['ignore', log, log] }).unref()
+      for (let i = 0; i < 50; i++) {
+        await new Promise((r) => setTimeout(r, 100))
+        const r = runningHub(repo.common)
+        if (r) return console.log(`agent-lead hub running: http://127.0.0.1:${r.port}/ (pid ${r.pid}; log ${path.join(repo.common, 'agent-lead-hub.log')})`)
+      }
+      throw new Error(`the hub did not start; see ${path.join(repo.common, 'agent-lead-hub.log')}`)
+    }
+    await startServer(args)
+    return
+  }
+  if (cmd === 'stdio') return stdio(args)
+  if (cmd === 'install-shim') {
+    mkdirSync(path.dirname(SHIM), { recursive: true })
+    writeFileSync(SHIM, `#!/bin/sh\n# agent-lead hub (installed by setup.sh for agent-lead ${VERSION})\nexec node "${fileURLToPath(import.meta.url)}" "$@"\n`)
+    chmodSync(SHIM, 0o755)
+    return console.log(`✔ installed ${SHIM}`)
+  }
+  const repo = repoOf(opt(args, '--repo', process.cwd()))
+  if (!repo) throw new Error('not inside a git repository')
+  const r = runningHub(repo.common)
+  const api = async (p, payload) => {
+    if (!r) throw new Error('hub not running: node <tools>/hub.mjs start --background (in the lead checkout)')
+    const res = await fetch(`http://127.0.0.1:${r.port}${p}`, payload ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) } : undefined)
+    const json = await res.json()
+    if (!res.ok) throw new Error(json.error ?? res.statusText)
+    return json
+  }
+  if (cmd === 'stop') {
+    if (!r) return console.log('hub not running')
+    process.kill(r.pid, 'SIGTERM')
+    return console.log(`stopped the hub (pid ${r.pid})`)
+  }
+  if (cmd === 'status') {
+    if (!r) return console.log('hub not running')
+    const s = await api('/api/state')
+    console.log(`hub: http://127.0.0.1:${r.port}/  root ${s.root}`)
+    for (const a of s.agents) console.log(`  ${a.name.padEnd(12)} ${a.role.padEnd(6)} ${(a.online ? a.state : 'offline').padEnd(9)} ${a.task ?? ''} ${a.doing ?? ''}${a.locks.length ? `  locks: ${a.locks.join(', ')}` : ''}${a.unread ? `  unread ${a.unread}` : ''}`)
+    return
+  }
+  if (cmd === 'send') {
+    const as = opt(args, '--as', 'lead')
+    const [to, ...words] = args
+    if (!to || !words.length) throw new Error('usage: hub.mjs send <to> <text…> [--as lead]')
+    return console.log(JSON.stringify(await api('/api/send', { to, text: words.join(' '), as })))
+  }
+  if (cmd === 'release') {
+    if (!args[0]) throw new Error('usage: hub.mjs release <agent>')
+    if (!r) return
+    return console.log(JSON.stringify(await api('/api/release', { agent: args[0] })))
+  }
+  if (cmd === 'connect') {
+    const agent = args[0] ?? agentFor(repo.toplevel, repo.common, r?.root)
+    const line = commandLine()
+    const port = r?.port ?? DEFAULT_PORT
+    console.log(`Connect an agent to the hub. Each one is named by its checkout (here: "${agent}"); add --agent <name> to force a name.
+
+Any CLI with HTTP MCP: url http://127.0.0.1:${port}/mcp/${agent}
+Any CLI with stdio MCP: command ${line} stdio   (run from the agent's checkout)
+
+Claude Code (in the checkout):   claude mcp add agent-lead-hub -- ${line} stdio
+   or commit .mcp.json: {"mcpServers":{"agent-lead-hub":{"command":"sh","args":["-c","exec \\"$HOME/.claude/agent-runs/agent-lead-hub\\" stdio"]}}}
+Codex:                           codex mcp add agent-lead-hub -- ${line} stdio
+Gemini CLI / Qwen Code:          settings.json  "mcpServers": {"agent-lead-hub": {"command": "sh", "args": ["-c", "exec ${line.replaceAll('"', '\\"')} stdio"]}}
+Cursor (.cursor/mcp.json):       {"mcpServers": {"agent-lead-hub": {"url": "http://127.0.0.1:${port}/mcp/${agent}"}}}
+OpenCode (opencode.json):        "mcp": {"agent-lead-hub": {"type": "remote", "url": "http://127.0.0.1:${port}/mcp/${agent}"}}
+Amp (settings.json):             "amp.mcpServers": {"agent-lead-hub": {"url": "http://127.0.0.1:${port}/mcp/${agent}"}}
+${r ? '' : '\n(The hub is not running yet: node <tools>/hub.mjs start --background in the lead checkout.)'}`)
+    return
+  }
+  console.error('usage: hub.mjs start [--background] | stop | status | stdio | connect [agent] | send <to> <text> | release <agent> | install-shim')
+  process.exit(2)
+}
+
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  main().catch((e) => {
+    console.error(String(e.message ?? e))
+    process.exit(1)
+  })
+}

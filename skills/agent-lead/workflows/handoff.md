@@ -46,6 +46,11 @@ adopt one their tool made: `--path <dir>`), and give each worker the prompt `pro
 overlap another worker's task. The prompt names that worker's checkout and port. `worker.mjs list` shows which have uncommitted work. Review and
 land them one at a time (SKILL.md section 6b).
 
+## With the hub (workflows/hub.md)
+When the project runs the hub, connected workers get their prompts from the hub instead of the user: `hub_assign`
+sends the prompt, a `report` message replaces "report ready", and the owner can move and assign tasks on the live
+board. Paste prompts only for workers that are not connected (cloud agents, a CLI without MCP).
+
 ## Keeping the worker's checkout right
 
 - After you land an item, fast-forward the worker's checkout to the lead branch (`git -C <worker> merge --ff-only

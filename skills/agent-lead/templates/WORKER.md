@@ -32,6 +32,18 @@ right after). Not `ship`, `done` or `land`: they change the plan or commit.
 Other workers may be running in other checkouts. Stay inside the files your brief lists under "Files". Use the port
 in `$AGENT_LEAD_PORT` for your dev server when it is set. Take a lock (`lock.mjs`) before a shared resource.
 
+## The hub (when the project runs one)
+When your session has the `agent-lead-hub` MCP tools, the lead, the owner and the other workers are connected live:
+- `hub_whoami` first. `hub_status` when you start the task and at each step (task key + one line of what you do).
+- Before editing a file: `hub_lock` with its repo-relative path. If another agent holds it, the call waits and then
+  gives it to you. Edit, then `hub_unlock` at once: a lock is for seconds, not for the task. If the answer lists
+  `alsoChangedBy`, another checkout changed that file too: keep your edit small and mention it in the report.
+- `hub_inbox` between steps. The lead's or the owner's instruction comes first once your current step is done;
+  "stop" means stop now. Ask the lead with `hub_send` (to "lead", kind "question") instead of guessing.
+- Done: write the report, `hub_report` with two or three lines, then wait for the next instruction: `hub_inbox` with
+  `wait_seconds` 50, again and again, until one arrives. Then do it (it is the next prompt).
+- Never put secrets, keys or passwords in a hub message.
+
 ## The focus rule
 Finish the task you are on before anything else. Do the whole brief in the order written (code, tests, checks, report)
 and do not start work outside it, even if something looks tempting. If you run out of budget, write the report with

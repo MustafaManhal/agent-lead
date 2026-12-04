@@ -1,0 +1,257 @@
+// The hub's state and rules, without any I/O: agents and what each is doing, messages between them, and file locks.
+// tools/hub.mjs wraps it in an HTTP server (MCP for the agents, a live board for the owner) and saves it to disk.
+// Everything here is synchronous except the two waits (inbox and lock), which resolve when another call changes the
+// state or the time runs out.
+
+export const MAX_WAIT_S = 55
+export const LOCK_MINUTES = 10
+const MAX_MESSAGES = 500
+const OFFLINE_MS = 3 * 60 * 1000
+
+/** The text every agent gets when it connects (MCP `instructions`), and the rules WORKER.md repeats. */
+export const RULES = `You are connected to the agent-lead hub: the lead (boss), the owner and every worker share it.
+- Your name is fixed by your checkout; hub_whoami shows it.
+- Starting a task or a new step: hub_status with what you are doing (and the task key).
+- Before you edit a file: hub_lock with its repo-relative path(s). If another agent holds it, hub_lock waits for the
+  release (up to wait_seconds) and then gives it to you. Edit, then hub_unlock right away; a lock is for the seconds
+  you are editing, not for the whole task.
+- Between steps: hub_inbox. A message from the lead or the owner comes before your own plan once the current step is
+  done; "stop" means stop now.
+- Done with a task: write the report the brief asks for, hub_report with a short summary, hub_unlock, then wait for
+  the next instruction: hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, again and again, until one arrives. Then do it.
+- Ask the lead with hub_send (to "lead") instead of guessing. Never put secrets, keys or passwords in a message.`
+
+const now = () => Date.now()
+
+/** A repo-relative path: forward slashes, no leading "./" or "/", no "..". A trailing "/" marks a folder. */
+export function normPath(p) {
+  if (typeof p !== 'string') return null
+  let s = p.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  s = s.replace(/\/{2,}/g, '/')
+  if (!s || s === '.' || s.split('/').includes('..')) return null
+  return s
+}
+
+/** Whether two locked paths cover the same file: equal, or one is a folder ("a/") holding the other. */
+export function overlaps(a, b) {
+  if (a === b) return true
+  if (a.endsWith('/') && b.startsWith(a)) return true
+  if (b.endsWith('/') && a.startsWith(b)) return true
+  return false
+}
+
+export class Hub {
+  constructor(saved = {}) {
+    this.agents = saved.agents ?? {}
+    this.messages = saved.messages ?? []
+    this.locks = saved.locks ?? {}
+    this.wanted = saved.wanted ?? {}
+    this.seq = saved.seq ?? 0
+    this.root = saved.root ?? null
+    this.version = 0
+    this.listeners = new Set()
+    this.waiters = new Set()
+  }
+
+  toJSON() {
+    return { root: this.root, seq: this.seq, agents: this.agents, messages: this.messages, locks: this.locks, wanted: this.wanted }
+  }
+
+  /** Something changed: bump the version, wake every waiter so it re-checks, tell the listeners (save, board). */
+  changed() {
+    this.version++
+    for (const w of [...this.waiters]) w()
+    for (const l of this.listeners) l(this.version)
+  }
+
+  /** Waits until changed() runs or `ms` passes; resolves either way. */
+  waitForChange(ms, signal) {
+    return new Promise((resolve) => {
+      let timer
+      const done = () => {
+        clearTimeout(timer)
+        this.waiters.delete(done)
+        signal?.removeEventListener?.('abort', done)
+        resolve()
+      }
+      timer = setTimeout(done, ms)
+      this.waiters.add(done)
+      signal?.addEventListener?.('abort', done)
+    })
+  }
+
+  // ---- Agents ---------------------------------------------------------------------------------------------------
+
+  /** Records that `name` is here (every call does this) and returns its record. */
+  touch(name, info = {}) {
+    const a = this.agents[name] ?? {
+      name,
+      role: name === 'lead' ? 'lead' : name === 'owner' ? 'owner' : 'worker',
+      state: 'idle',
+      doing: '',
+      task: null,
+      files: [],
+      since: now(),
+    }
+    for (const k of ['checkout', 'cli', 'port']) if (info[k] != null) a[k] = info[k]
+    a.lastSeen = now()
+    this.agents[name] = a
+    return a
+  }
+
+  setStatus(name, { doing, task, files, state } = {}) {
+    const a = this.touch(name)
+    if (typeof doing === 'string') a.doing = doing.slice(0, 500)
+    if (task !== undefined) a.task = task ? String(task).slice(0, 60) : null
+    if (Array.isArray(files)) a.files = files.map(normPath).filter(Boolean).slice(0, 50)
+    if (state) {
+      if (!['working', 'idle', 'waiting', 'blocked', 'reported'].includes(state)) throw new Error('state must be working, idle, waiting, blocked or reported')
+      a.state = state
+    } else if (typeof doing === 'string' && doing) a.state = 'working'
+    a.since = now()
+    this.changed()
+    return a
+  }
+
+  /** Every agent with its locks and unread count; "online" means it called the hub in the last 3 minutes. */
+  list() {
+    this.reap()
+    return Object.values(this.agents)
+      .sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name, 'en', { numeric: true }) : a.role === 'lead' ? -1 : b.role === 'lead' ? 1 : a.role.localeCompare(b.role)))
+      .map((a) => ({
+        ...a,
+        online: a.lastSeen != null && now() - a.lastSeen < OFFLINE_MS,
+        locks: Object.values(this.locks).filter((l) => l.holder === a.name).map((l) => l.path),
+        unread: this.unread(a.name).length,
+      }))
+  }
+
+  // ---- Messages -------------------------------------------------------------------------------------------------
+
+  send(from, { to, text, kind = 'message', task = null }) {
+    if (typeof to !== 'string' || !to.trim()) throw new Error('to: an agent name, "lead", "owner" or "all"')
+    if (typeof text !== 'string' || !text.trim()) throw new Error('text is empty')
+    if (!['message', 'instruction', 'question', 'answer', 'report', 'info'].includes(kind)) throw new Error('kind must be message, instruction, question, answer, report or info')
+    if (from !== 'hub') this.touch(from)
+    const m = { id: ++this.seq, from, to: to.trim(), kind, text: text.slice(0, 20000), task: task ?? null, at: now(), readBy: [] }
+    this.messages.push(m)
+    if (this.messages.length > MAX_MESSAGES) this.messages.splice(0, this.messages.length - MAX_MESSAGES)
+    this.changed()
+    return m
+  }
+
+  unread(name) {
+    return this.messages.filter((m) => (m.to === name || (m.to === 'all' && m.from !== name)) && !m.readBy.includes(name))
+  }
+
+  /** Unread messages for `name`, marked read. With waitS > 0 and nothing unread, waits for one (or the time). */
+  async inbox(name, waitS = 0, signal) {
+    this.touch(name)
+    const until = now() + Math.min(Math.max(Number(waitS) || 0, 0), MAX_WAIT_S) * 1000
+    const agent = this.agents[name]
+    const before = agent.state
+    if (waitS > 0 && before !== 'working' && before !== 'waiting') {
+      agent.state = 'waiting'
+      this.changed()
+    }
+    try {
+      for (;;) {
+        const list = this.unread(name)
+        if (list.length || now() >= until || signal?.aborted) {
+          for (const m of list) m.readBy.push(name)
+          if (list.length) this.changed()
+          return list.map(({ readBy, ...m }) => m)
+        }
+        await this.waitForChange(until - now(), signal)
+      }
+    } finally {
+      this.touch(name)
+      if (agent.state === 'waiting' && before !== 'waiting') agent.state = before
+    }
+  }
+
+  /** The last messages to or from `name` (or all of them), newest last, for the board and the lead. */
+  history({ name = null, limit = 50 } = {}) {
+    const list = name ? this.messages.filter((m) => m.from === name || m.to === name || m.to === 'all') : this.messages
+    return list.slice(-limit)
+  }
+
+  // ---- Locks ----------------------------------------------------------------------------------------------------
+
+  reap() {
+    let gone = false
+    for (const [p, l] of Object.entries(this.locks)) {
+      if (l.until <= now()) {
+        delete this.locks[p]
+        gone = true
+      }
+    }
+    if (gone) this.changed()
+  }
+
+  /** The locks held by others that cover any of `paths`. */
+  conflicts(name, paths) {
+    this.reap()
+    return Object.values(this.locks).filter((l) => l.holder !== name && paths.some((p) => overlaps(p, l.path)))
+  }
+
+  /**
+   * Locks all of `paths` for `name` at once, or none: when another agent holds one, waits up to waitS for it to be
+   * released. Returns { granted, paths, heldBy }. Locks expire after `minutes` (default 10) unless renewed.
+   */
+  async lock(name, { paths, reason = '', waitS = 20, minutes = LOCK_MINUTES } = {}, signal) {
+    const list = [...new Set((Array.isArray(paths) ? paths : [paths]).map(normPath))]
+    if (!list.length || list.includes(null)) throw new Error('paths: one or more repo-relative paths (a folder ends with "/")')
+    const ttl = Math.min(Math.max(Number(minutes) || LOCK_MINUTES, 1), 120) * 60 * 1000
+    const until = now() + Math.min(Math.max(Number(waitS) || 0, 0), MAX_WAIT_S) * 1000
+    const a = this.touch(name)
+    const before = a.state
+    try {
+      for (;;) {
+        const held = this.conflicts(name, list)
+        if (!held.length) {
+          for (const p of list) this.locks[p] = { path: p, holder: name, reason: String(reason).slice(0, 200), at: now(), until: now() + ttl }
+          if (a.state === 'blocked') a.state = before
+          this.changed()
+          return { granted: true, paths: list, heldBy: [] }
+        }
+        if (now() >= until || signal?.aborted) {
+          return { granted: false, paths: list, heldBy: held.map(({ path, holder, reason: why, until: u }) => ({ path, holder, reason: why, expiresInS: Math.round((u - now()) / 1000) })) }
+        }
+        // Mark blocked once; waiting must not call changed() again, or two waiters would wake each other forever.
+        if (a.state !== 'blocked') {
+          a.state = 'blocked'
+          this.changed()
+        }
+        await this.waitForChange(Math.min(until - now(), 5000), signal)
+      }
+    } finally {
+      if (a.state === 'blocked' && before !== 'blocked') a.state = before
+    }
+  }
+
+  /** Releases `paths` (all of `name`'s locks when empty); the lead and the owner may release anyone's. */
+  unlock(name, paths = null, { force = false } = {}) {
+    const list = paths && paths.length ? paths.map(normPath).filter(Boolean) : null
+    const released = []
+    for (const [p, l] of Object.entries(this.locks)) {
+      const mine = l.holder === name || force
+      if (!mine) continue
+      if (list && !list.some((x) => x === p || overlaps(x, p))) continue
+      if (list === null && l.holder !== name) continue
+      delete this.locks[p]
+      released.push(p)
+    }
+    this.touch(name)
+    if (released.length) this.changed()
+    return released
+  }
+
+  /** Whether `name` may edit `path` now: { ok } or { ok: false, holder, reason }. */
+  check(name, path) {
+    const p = normPath(path)
+    if (!p) return { ok: true }
+    const held = this.conflicts(name, [p])
+    return held.length ? { ok: false, holder: held[0].holder, path: held[0].path, reason: held[0].reason } : { ok: true }
+  }
+}

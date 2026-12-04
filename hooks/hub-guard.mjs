@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// Claude Code hook for the agent-lead hub (plugin.json declares it).
+//   pre:  before Edit/Write/MultiEdit/NotebookEdit, refuse the edit when another agent holds a hub lock on the file.
+//   post: after any tool, remind the agent of unread hub messages.
+// Silent and fast (no network) when the repository has no running hub.
+import { spawnSync } from 'node:child_process'
+import { readFileSync, realpathSync } from 'node:fs'
+import path from 'node:path'
+
+const mode = process.argv[2]
+const readJson = (f) => {
+  try {
+    return JSON.parse(readFileSync(f, 'utf8'))
+  } catch {
+    return null
+  }
+}
+const real = (p) => {
+  try {
+    return realpathSync(p)
+  } catch {
+    return path.resolve(p)
+  }
+}
+
+let input = ''
+process.stdin.on('data', (c) => (input += c))
+process.stdin.on('end', () => main().catch(() => process.exit(0)))
+
+async function main() {
+  const event = JSON.parse(input || '{}')
+  const cwd = event.cwd || process.cwd()
+  const top = spawnSync('git', ['rev-parse', '--show-toplevel', '--git-common-dir'], { cwd, encoding: 'utf8' })
+  if (top.status !== 0) return
+  const [toplevel, commonRel] = top.stdout.trim().split('\n')
+  const common = path.resolve(toplevel, commonRel)
+  const hub = readJson(path.join(common, 'agent-lead-hub.json'))
+  if (!hub?.port || !hub.pid) return
+  try {
+    process.kill(hub.pid, 0)
+  } catch {
+    return
+  }
+  const me = real(toplevel)
+  const workers = readJson(path.join(common, 'agent-lead-workers.json'))?.workers ?? []
+  const agent = process.env.AGENT_LEAD_AGENT || workers.find((w) => real(w.path) === me)?.name || (hub.root && real(hub.root) === me ? 'lead' : null)
+  if (!agent) return
+  const get = async (p) => (await fetch(`http://127.0.0.1:${hub.port}${p}`, { signal: AbortSignal.timeout(1500) })).json()
+
+  if (mode === 'pre') {
+    const file = event.tool_input?.file_path ?? event.tool_input?.notebook_path
+    if (!file) return
+    const rel = path.relative(me, real(path.isAbsolute(file) ? file : path.join(cwd, file)))
+    if (!rel || rel.startsWith('..')) return
+    const r = await get(`/api/check?agent=${encodeURIComponent(agent)}&path=${encodeURIComponent(rel.split(path.sep).join('/'))}`)
+    if (r.ok !== false) return
+    process.stdout.write(JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `${r.holder} holds a hub lock on ${r.path}${r.reason ? ` (${r.reason})` : ''}. Call hub_lock for this file (it waits for the release), edit, then hub_unlock.`,
+      },
+    }))
+    return
+  }
+  if (mode === 'post') {
+    if (/hub_inbox$/.test(event.tool_name ?? '')) return
+    const r = await get(`/api/unread?agent=${encodeURIComponent(agent)}`)
+    if (!r.count) return
+    const last = r.last ? ` Latest from ${r.last.from} (${r.last.kind}): "${r.last.text}"` : ''
+    process.stdout.write(JSON.stringify({
+      hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `agent-lead hub: ${r.count} unread message(s) for ${agent}.${last} Call hub_inbox after this step.` },
+    }))
+  }
+}

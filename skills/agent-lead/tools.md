@@ -20,6 +20,21 @@ Write the full path into the project's LEAD.md and briefs (section 4, Commands),
    checkout, for example `pnpm install`). Commit it: it is project knowledge, not a secret.
 3. Put the commands in LEAD.md section 4.
 
+## The hub (`hub.mjs`, `workflows/hub.md`)
+
+| Command | What it does |
+| --- | --- |
+| `hub.mjs start [--background] [--port n]` | One local server per project (lead checkout): MCP for every agent at `/mcp/<agent>`, the owner's live board at `/`. Port 4747 or `config.hub.port`. |
+| `hub.mjs status` / `stop` | Every agent on one line (state, task, doing, locks, unread) / stop the server. |
+| `hub.mjs stdio [--agent n]` | MCP over stdio for CLIs without HTTP MCP; the agent name comes from the checkout. Installed as `~/.claude/agent-runs/agent-lead-hub`. |
+| `hub.mjs connect [agent]` | The MCP settings for Claude Code, Codex, Gemini, Qwen, Cursor, OpenCode and Amp. |
+| `hub.mjs send <to> <text> [--as lead]` / `release <agent>` | A message from the shell / drop an agent's locks (`land.mjs` does it after a merge). |
+
+MCP tools: `hub_whoami`, `hub_status`, `hub_agents`, `hub_send`, `hub_inbox` (waits up to 55 s), `hub_lock`
+(all-or-none, waits for a release), `hub_unlock`, `hub_locks`, `hub_board`, `hub_history`, `hub_report`, and for the
+lead `hub_assign` and `hub_move`. `hooks/hub-guard.mjs` (Claude Code) refuses an edit to a file another agent holds
+and mentions unread messages after each tool.
+
 ## The item loop
 
 | Tool | What it does |

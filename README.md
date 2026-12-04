@@ -199,6 +199,26 @@ What changes when the lead is not Claude Code:
 
 Workers need nothing installed: any coding agent CLI can be the worker in either workflow.
 
+## The hub: a live board and every agent connected
+
+For several workers at once, start the hub in the lead checkout:
+
+```
+node <skill>/tools/hub.mjs start --background    # board at http://127.0.0.1:4747/
+```
+
+Every agent (Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode, Cursor, Amp, …) connects to it over MCP
+(`hub.mjs connect` prints the settings). Then:
+
+- the board shows three columns (Not started, In progress, Done) and a card per worker with what it is doing now;
+  drag a task to a column to change it, or onto a worker to give it to them: the hub sends the worker its prompt;
+- the lead and the workers message each other, and a worker that finished waits for its next instruction instead of
+  waiting for you to paste one;
+- before editing a file an agent locks it; anyone else who needs that file waits a few seconds for the release.
+  Claude Code agents are also stopped by a hook if they forget.
+
+Details, and what locks can and cannot prevent across checkouts: `skills/agent-lead/workflows/hub.md`.
+
 ## Pane mode
 
 Install and sign in to the worker CLI(s) you want to use. The plugin's first-run setup already installed

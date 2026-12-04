@@ -209,6 +209,12 @@ and run log; `worker.mjs list` shows them with their state (running, stale, done
   worse; they do not finish a phase faster when its items depend on each other or share files. Say so when the
   owner adds one that the Needs attention box shows would sit idle.
 
+## 6c. The hub (live board, messages, locks)
+When the project has more than one worker, or the owner wants the live board, run the hub: `node <tools>/hub.mjs
+start --background` in the lead checkout, then work through its MCP tools (`hub_inbox`, `hub_assign`, `hub_send`,
+`hub_agents`, `hub_move`). Read `workflows/hub.md` before the first use in a project: how agents connect, how
+assignments reach a waiting worker, what locks protect and what they cannot.
+
 ## 7. When the worker stops early
 
 A quota limit, a crash or a refused command can end a run. Look at the worker's checkout first:

@@ -23,6 +23,8 @@ chmod +x "$dest/agent-run" "$dest/run-agent.sh"
 cp "$here/agent-view.mjs" "$dest/"
 [ -f "$here/../../hooks/parse.ts" ] && cp "$here/../../hooks/parse.ts" "$dest/"
 echo "$here/tools" > "$dest/tools-path"
+# The hub command every agent's MCP settings call (agent-lead-hub stdio), pointing at this version's tools.
+node "$here/tools/hub.mjs" install-shim
 echo "✔ installed agent-run, run-agent.sh and worker-rules.md in $dest"
 bash "$here/install-lead.sh"
 
