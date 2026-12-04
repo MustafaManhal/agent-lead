@@ -116,7 +116,7 @@ const entries = [...groups.values()].map((g) => {
   // openState is what the brief is when its item is not ticked: the page needs it when the owner reopens a task.
   const openState = parked ? 'parked' : reported >= round ? 'report' : round > 1 ? 'round' : 'ready'
   const state = done ? 'done' : openState
-  return { brief: g.base + '.md', base: g.base, key, item, pin: pin === 'any' ? null : pin, needs, files: filesOf(text), size, round, state, openState, started: reported > 0 || round > 1 }
+  return { brief: g.base + '.md', base: g.base, key, item, pin: pin === 'any' ? null : pin, needs, files: filesOf(text), size, round, inRound: inBrief.length ? Math.max(...inBrief) : null, state, openState, started: reported > 0 || round > 1 }
 })
 
 // ---- Who does what --------------------------------------------------------------------------------------------
@@ -199,6 +199,8 @@ function promptText(e, w, where) {
   const task = e.key ? `Task ${e.key}. ` : ''
   const briefPath = `${lead}/.agent-lead/briefs/${e.base}${e.round > 1 ? `-${e.round}` : ''}.md`
   const reportPath = `${lead}/.agent-lead/briefs/${e.base}.report.md`
+  // A round written into the brief itself: point at its section, and the answer is "Round N" with the same N.
+  if (e.round > 1 && e.inRound) return `${task}You are ${w}. Read the "Review round ${e.inRound}" section in ${lead}/.agent-lead/briefs/${e.base}.md (review notes) and fix those points. Follow ${lead}/.agent-lead/WORKER.md. ${where} Never commit. Add a "Round ${e.inRound}" section to ${reportPath} when done, or if you run out of quota, then stop.`
   return e.round > 1
     ? `${task}You are ${w}. Read ${briefPath} (review notes) and fix those points. Follow ${lead}/.agent-lead/WORKER.md. ${where} Never commit. Add a "Round ${e.round}" section to ${reportPath} when done, or if you run out of quota, then stop.`
     : `${task}You are the worker (${w}). Read ${lead}/.agent-lead/WORKER.md, then do the task in ${briefPath}. ${where} Never commit. When done, or if you run out of quota, write ${reportPath} as WORKER.md says, then stop.`

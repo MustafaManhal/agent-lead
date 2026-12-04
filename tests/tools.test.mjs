@@ -217,7 +217,11 @@ test('prompts follow each brief from ready to reported to round to done, and sho
   // A review round written into the brief itself counts as a round; a Parked section takes the brief off the board.
   const exportBrief = '# Task 02: export\nItem: Export to CSV\nWorker: worker-2\n'
   await writeFile(join(briefs, '02-export.md'), exportBrief + '\n## Review round 1 (lead)\nfix x\n')
-  assert.match((await p.node('prompts', '--worker', 'worker-2')).out, /M1-3 02-export\.md \(round 2\)/)
+  const inRound = (await p.node('prompts', '--worker', 'worker-2')).out
+  assert.match(inRound, /M1-3 02-export\.md \(round 2\)/)
+  assert.match(inRound, /Read the "Review round 1" section in .*\/02-export\.md \(review notes\)/)
+  assert.match(inRound, /Add a "Round 1" section to .*02-export\.report\.md/)
+  assert.doesNotMatch(inRound, /02-export-2\.md/)
   await writeFile(join(briefs, '02-export.md'), exportBrief + '\n## Parked\nlater\n')
   const parked = await p.node('prompts', '--worker', 'worker-2')
   assert.match(parked.out, /worker-2: 0 open/)
