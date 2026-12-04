@@ -1,6 +1,6 @@
 {
   "name": "agent-lead",
-  "version": "0.20.2",
+  "version": "0.21.0",
   "description": "Make Claude Code the lead of any project and another coding agent (agy, Codex, Gemini, Qwen, OpenCode, Cursor, Claude Code, Aider, …) the worker: /lead sets up the six product docs and the checklist, writes briefs, reviews and commits; Handoff (you paste prompts) or Pane (watch it live) workflows",
   "author": {
     "name": "Mustafa Manhal"
@@ -58,6 +58,28 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/hub-guard.mjs\" post",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/hub-guard.mjs\" busy",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/hub-guard.mjs\" idle",
             "timeout": 5
           }
         ]

@@ -348,7 +348,8 @@ export function boardClient(V) {
     }
   }
   ;(async () => {
-    db = await use('db')
+    // Served by the hub (team-view.mjs), edits go straight to the hub instead of the page's db.
+    db = window.__agentLeadDb || (await use('db'))
     if (!db) return
     const user = await use('user')
     let can = null

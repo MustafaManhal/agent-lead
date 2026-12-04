@@ -1,22 +1,24 @@
 # The hub: the lead, the owner and every worker connected live
 
 The hub is one small local server per project (`tools/hub.mjs`). Every agent connects to it over MCP, and the owner
-gets a live board in the browser. It replaces most pasting in Handoff mode:
+gets the checklist page live in the browser. It replaces most pasting in Handoff mode:
 
 - **Everyone sees everyone.** Each agent's state (working, waiting, blocked, reported, offline), its task, one line of
   what it is doing, the files it holds locked, and the files its checkout changed that are not landed yet.
 - **Messages both ways.** The lead and the owner send instructions to a worker; a worker asks the lead, reports, or
   tells another worker. Messages wait in the hub until the agent reads them (`hub_inbox`).
 - **Workers wait for work.** A worker that finished calls `hub_inbox` with a wait in a loop. When the lead (or the
-  owner from the board) assigns its next task, the hub sends the worker its prompt and it starts. No pasting.
+  owner from the page) assigns its next task, the hub sends the worker its prompt and it starts. No pasting.
 - **Short file locks.** Before editing a file an agent calls `hub_lock`. If another agent holds it, the call waits
   for the release (seconds) and then grants it. For Claude Code agents a hook also refuses an edit to a file someone
   else holds. `land.mjs` releases a worker's locks when its branch lands.
-- **The owner's board.** `http://127.0.0.1:<port>/`: three columns (Not started, In progress, Done) from the plan's
-  markers, and a bar of worker cards. Drag a task to a column to change its marker. Drop it on a worker to give it
-  to them: with an open brief the hub records the assignment (`prompts.mjs --assign`) and sends the prompt; without
-  one it asks the lead to write the brief first. "Add worker" runs `worker.mjs add`. Messages to any agent from the
-  page.
+- **The owner's page.** `http://127.0.0.1:<port>/` is the checklist page, live. On top, a card per agent: the
+  lead and every worker, online or not, working / waiting / idle / waiting for a file / reported, the task and its
+  title, the current step, the files it holds, files changed and not landed, unread messages, its CLI, and a
+  "Message" box. Below, the checklist as always; its status and worker menus apply at once through the hub (a worker
+  picked for a task with an open brief gets the prompt right away; without a brief the lead is asked to write one).
+  The page reloads itself when the plan or a brief changes. The cloud copy of the checklist (the published artifact)
+  has the same cards as of its last publish: a page on claude.ai cannot reach a server on this computer.
 
 ## What locks do and do not do
 
@@ -29,7 +31,7 @@ to ask the lead to land one branch first. In a checkout that several agents shar
 ## Start it (the lead, once per session)
 
 ```
-node <tools>/hub.mjs start --background     # in the lead checkout; prints the board URL
+node <tools>/hub.mjs start --background     # in the lead checkout; prints the page URL
 node <tools>/hub.mjs status                 # every agent, one line each
 node <tools>/hub.mjs connect [<agent>]      # MCP settings for each CLI, ready to paste
 ```
@@ -66,7 +68,7 @@ project still finds the hub: every running hub is listed in `~/.claude/agent-run
   `{"mcpServers":{"agent-lead-hub":{"command":"sh","args":["-c","exec \"$HOME/.claude/agent-runs/agent-lead-hub\" stdio"]}}}`.
 - **HTTP only** clients: `http://127.0.0.1:<port>/mcp/<agent>` (the URL names the agent).
 - **Cloud agents** (for example a hosted Devin) cannot reach a hub on this Mac. Keep pasting prompts for them; the
-  board still shows their tasks.
+  page still shows their tasks.
 
 ## The lead's loop with the hub
 
@@ -76,9 +78,9 @@ project still finds the hub: every running hub is listed in `~/.claude/agent-run
 3. A `report` message means the worker finished: review as usual (SKILL.md section 2), then either `hub_assign` the
    review round (the next `-N` brief, same worker) or ship and land. `land.mjs` tells the worker it landed.
 4. Answer `question` messages with `hub_send` (kind `answer`). Tell the owner with `hub_send` to `owner` only when
-   it needs them; the owner reads the board.
-5. The owner's board moves and assignments come in as `info` and `instruction` messages from `owner`. Plan marker
-   changes made from the board are in the lead checkout: commit them with the next `ship` (or `done.mjs`).
+   it needs them; the owner reads the page.
+5. The owner's changes and assignments on the page come in as `info` and `instruction` messages from `owner`. Plan marker
+   changes made from the page are in the lead checkout: commit them with the next `ship` (or `done.mjs`).
 
 ## Worker rules (WORKER.md repeats them)
 

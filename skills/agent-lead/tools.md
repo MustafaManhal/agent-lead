@@ -24,7 +24,7 @@ Write the full path into the project's LEAD.md and briefs (section 4, Commands),
 
 | Command | What it does |
 | --- | --- |
-| `hub.mjs start [--background] [--port n]` | One local server per project (lead checkout): MCP for every agent at `/mcp/<agent>`, the owner's live board at `/`. Port 4747 or `config.hub.port`. |
+| `hub.mjs start [--background] [--port n]` | One local server per project (lead checkout): MCP for every agent at `/mcp/<agent>`, the owner's live checklist page at `/` (team cards on top, edits applied at once). Port 4747 or `config.hub.port`. |
 | `hub.mjs status` / `stop` | Every agent on one line (state, task, doing, locks, unread) / stop the server. |
 | `hub.mjs stdio [--agent n]` | MCP over stdio; the agent name comes from `hub_join`, the checkout, or `--agent`. Installed as `~/.claude/agent-runs/agent-lead-hub`. |
 | `agent-lead-hub <n> [cli]` (= `hub.mjs worker`) | Open worker n: start the hub if down, connect the CLI once (user-level, no name in it), start the CLI in the worker's checkout with the join prompt. No CLI: the one it used last. `--print` shows the command. |

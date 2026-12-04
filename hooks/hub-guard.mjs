@@ -2,6 +2,7 @@
 // Claude Code hook for the agent-lead hub (plugin.json declares it).
 //   pre:  before Edit/Write/MultiEdit/NotebookEdit, refuse the edit when another agent holds a hub lock on the file.
 //   post: after any tool, remind the agent of unread hub messages.
+//   busy: the session started a turn (UserPromptSubmit); idle: it ended one (Stop). The owner's page shows it.
 // Silent and fast (no network) when the repository has no running hub.
 import { spawnSync } from 'node:child_process'
 import { readFileSync, realpathSync } from 'node:fs'
@@ -61,6 +62,15 @@ async function main() {
         permissionDecisionReason: `${r.holder} holds a hub lock on ${r.path}${r.reason ? ` (${r.reason})` : ''}. Call hub_lock for this file (it waits for the release), edit, then hub_unlock.`,
       },
     }))
+    return
+  }
+  if (mode === 'busy' || mode === 'idle') {
+    await fetch(`http://127.0.0.1:${hub.port}/api/presence`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent, state: mode, cli: 'claude' }),
+      signal: AbortSignal.timeout(1500),
+    })
     return
   }
   if (mode === 'post') {

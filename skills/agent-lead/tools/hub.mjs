@@ -79,6 +79,7 @@ export function repoOf(dir) {
 
 const runtimeFile = (common) => path.join(common, 'agent-lead-hub.json')
 const stateFile = (common) => path.join(common, 'agent-lead-hub-state.json')
+export const teamFile = (common) => path.join(common, 'agent-lead-team.json')
 const workersOf = (common) => readJson(path.join(common, 'agent-lead-workers.json'))?.workers ?? []
 
 function alive(pid) {
@@ -553,7 +554,58 @@ async function startServer(args) {
   }
 
   // ---- HTTP ----
-  const boardHtml = path.join(here, '..', 'hub-board.html')
+  // ---- The checklist page, served live: the team strip on top, the board's edits applied at once ----
+  const teamSnapshot = () => {
+    const titles = new Map(computeBoard().tasks.map((t) => [t.key, t.title]))
+    return {
+      at: Date.now(),
+      hub: `http://127.0.0.1:${server.address().port}/`,
+      page: pageVersion(),
+      agents: agentView()
+        .filter((a) => a.role !== 'owner')
+        .map((a) => ({ name: a.name, role: a.role, online: a.online, state: a.state, task: a.task, taskTitle: a.task ? (titles.get(a.task) ?? null) : null, doing: a.doing, locks: a.locks, changedCount: a.changed.length, unread: a.unread, lastCall: a.lastSeen ?? null, cli: a.cli ?? null, port: a.port ?? null })),
+    }
+  }
+  // The snapshot every page build embeds (lib.buildPage reads it while the hub runs): the cloud copy shows the team
+  // as of its last publish.
+  let teamTimer = null
+  const writeTeam = () => {
+    clearTimeout(teamTimer)
+    teamTimer = setTimeout(() => {
+      try {
+        const tmp = `${teamFile(common)}.tmp`
+        writeFileSync(tmp, JSON.stringify(teamSnapshot()))
+        renameSync(tmp, teamFile(common))
+      } catch {}
+    }, 500)
+  }
+  hub.listeners.add(writeTeam)
+  const pageFile = () => (config.page?.out ? abs(config.page.out) : null)
+  const pageVersion = () => {
+    const f = pageFile()
+    return f && existsSync(f) ? String(Math.round(statSync(f).mtimeMs)) : null
+  }
+  let pageSig = null
+  /** Rebuilds the checklist page when the plan, a brief or an assignment changed since the last build. */
+  function ensurePage() {
+    const f = pageFile()
+    if (!f || !config.plan) return null
+    const sig = signature()
+    if (sig !== pageSig || !existsSync(f)) {
+      try {
+        writeFileSync(teamFile(common), JSON.stringify(teamSnapshot()))
+      } catch {}
+      lib.buildPage()
+      pageSig = signature()
+    }
+    return existsSync(f) ? readFileSync(f, 'utf8') : null
+  }
+  const servePage = () => {
+    const html = ensurePage()
+    if (!html) return '<!doctype html><meta charset="utf-8"><title>agent-lead hub</title><p>No checklist page: set "plan" and "page.out" in .agent-lead/config.json.</p>'
+    const boot = `<script>window.__AGENT_LEAD_HUB__=${JSON.stringify({ page: pageVersion() })}</script>`
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${boot}</head><body>${html}</body></html>`
+  }
   const sse = new Set()
   hub.listeners.add((v) => {
     for (const res of sse) res.write(`data: ${v}\n\n`)
@@ -610,7 +662,11 @@ async function startServer(args) {
         if (!out) return res.writeHead(202), res.end()
         return send(res, 200, out)
       }
-      if (url.pathname === '/' && req.method === 'GET') return send(res, 200, readFileSync(boardHtml, 'utf8'), 'text/html; charset=utf-8')
+      if (url.pathname === '/' && req.method === 'GET') return send(res, 200, servePage(), 'text/html; charset=utf-8')
+      if (url.pathname === '/api/team') {
+        ensurePage()
+        return send(res, 200, teamSnapshot())
+      }
       if (url.pathname === '/health') return send(res, 200, { ok: true, version: VERSION, root })
       if (url.pathname === '/api/state') return send(res, 200, statePayload())
       if (url.pathname === '/api/events') {
@@ -635,6 +691,11 @@ async function startServer(args) {
         const agent = named(url.searchParams.get('agent'))
         if (!agent) return send(res, 400, { error: 'agent?' })
         if (!hub.agents[agent]) touch(agent)
+        const cli = url.searchParams.get('cli')
+        if (cli && /^[A-Za-z0-9._-]{1,30}$/.test(cli) && hub.agents[agent].cli !== cli) {
+          hub.agents[agent].cli = cli
+          hub.changed()
+        }
         hub.heartbeat(agent)
         return send(res, 200, { ok: true })
       }
@@ -655,6 +716,16 @@ async function startServer(args) {
       if (url.pathname === '/api/send') {
         if (input.to !== 'all' && !hub.agents[input.to] && !registryInfo(input.to)) throw new Error(`no agent named ${input.to}`)
         return send(res, 200, { id: hub.send(by, { to: input.to, text: input.text, kind: input.kind ?? 'instruction' }).id })
+      }
+      // Claude Code hooks (hooks/hub-guard.mjs): a session started a turn (busy) or ended one (idle).
+      if (url.pathname === '/api/presence') {
+        const agent = named(input.agent)
+        if (!agent) throw new Error('agent?')
+        const a = touch(agent)
+        if (input.state === 'busy' && a.state !== 'working') hub.setStatus(agent, { state: 'working', doing: a.role === 'lead' ? 'Working on a request' : a.doing })
+        else if (input.state === 'idle' && a.state === 'working') hub.setStatus(agent, { state: 'idle', doing: a.role === 'lead' ? '' : a.doing })
+        if (input.cli && /^[A-Za-z0-9._-]{1,30}$/.test(input.cli)) a.cli = input.cli
+        return send(res, 200, { ok: true })
       }
       if (url.pathname === '/api/release') {
         if (!named(input.agent)) throw new Error('agent?')
@@ -742,12 +813,18 @@ async function stdio(args) {
     if (res.status === 202) return null
     return res.json()
   }
+  // The CLI that started this bridge (its parent process), shown on the owner's page: codex, vibe, devin, claude, …
+  const cliName = (() => {
+    const r = spawnSync('ps', ['-o', 'comm=', '-p', String(process.ppid)], { encoding: 'utf8' })
+    const n = path.basename((r.stdout || '').trim())
+    return /^[A-Za-z0-9._-]{1,30}$/.test(n) && !/^(node|sh|bash|zsh|launchd)$/.test(n) ? n : null
+  })()
   // Heartbeat while the session is open: the board shows the agent online even during long steps without hub calls.
   const beat = async () => {
     if (!named) return
     try {
       const port = repo && runningHub(repo.common)?.port
-      if (port) await fetch(`http://127.0.0.1:${port}/api/ping?agent=${encodeURIComponent(named)}`, { signal: AbortSignal.timeout(3000) })
+      if (port) await fetch(`http://127.0.0.1:${port}/api/ping?agent=${encodeURIComponent(named)}${cliName ? `&cli=${encodeURIComponent(cliName)}` : ''}`, { signal: AbortSignal.timeout(3000) })
     } catch {}
   }
   setInterval(beat, 30_000).unref()

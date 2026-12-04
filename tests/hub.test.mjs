@@ -98,7 +98,7 @@ async function setup(t) {
   await git(dir, 'config', 'user.name', 'Test')
   for (const d of ['docs', 'src', '.agent-lead/briefs']) await mkdir(join(dir, d), { recursive: true })
   await writeFile(join(dir, 'docs/06-implementation-plan.md'), PLAN)
-  await writeFile(join(dir, '.agent-lead/config.json'), JSON.stringify({ page: { sections: 'Milestones' }, checks: [] }))
+  await writeFile(join(dir, '.agent-lead/config.json'), JSON.stringify({ plan: 'docs/06-implementation-plan.md', page: { sections: 'Milestones', out: '.agent-lead/checklist.html', title: 'Demo plan' }, checks: [] }))
   await writeFile(join(dir, 'src/settings.ts'), 'export const a = 1\n')
   await writeFile(join(dir, '.gitignore'), '.agent-lead/briefs/\n.agent-lead/prompts.json\n')
   await git(dir, 'add', '-A')
@@ -360,4 +360,36 @@ test('an open session stays online through long steps without hub calls, and goe
   hub.checkOnline()
   assert.equal(hub.list()[0].online, false)
   assert.equal(changes, 2, 'going offline updates the board')
+})
+
+test('the owner page: the checklist with live team cards, edits through the hub, presence from Claude Code hooks', async (t) => {
+  const h = await setup(t)
+  const page = await (await fetch(`${h.url}/`)).text()
+  assert.match(page, /<!doctype html>/)
+  assert.match(page, /window.__AGENT_LEAD_HUB__=\{"page":"\d+"\}/)
+  assert.match(page, /id="team"/)
+  assert.match(page, /Settings screen/)
+  assert.doesNotMatch(page, /class="columns"/, 'no columns board any more')
+
+  // A heartbeat names the CLI; a Claude Code turn makes the lead busy, its end idle.
+  await fetch(`${h.url}/api/ping?agent=worker-1&cli=codex`)
+  const post = (p, b) => fetch(`${h.url}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) })
+  await post('/api/presence', { agent: 'lead', state: 'busy' })
+  let team = await (await fetch(`${h.url}/api/team`)).json()
+  const lead = team.agents.find((a) => a.name === 'lead')
+  assert.equal(lead.state, 'working')
+  assert.equal(lead.doing, 'Working on a request')
+  assert.equal(team.agents.find((a) => a.name === 'worker-1').cli, 'codex')
+  assert.equal(team.agents.find((a) => a.name === 'worker-1').online, true)
+  await post('/api/presence', { agent: 'lead', state: 'idle' })
+  team = await (await fetch(`${h.url}/api/team`)).json()
+  assert.equal(team.agents.find((a) => a.name === 'lead').state, 'idle')
+
+  // A status change from the page rebuilds the checklist: the page version moves, so open pages reload.
+  const before = team.page
+  await sleep(20)
+  await post('/api/move', { key: 'M1-3', status: 'done' })
+  team = await (await fetch(`${h.url}/api/team`)).json()
+  assert.notEqual(team.page, before)
+  assert.match(await readFile(join(h.dir, '.agent-lead/checklist.html'), 'utf8'), /id="team-data"/)
 })

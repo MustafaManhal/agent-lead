@@ -218,8 +218,8 @@ agent-lead-hub 1            # worker-1 again, in the CLI it used last
 It starts the hub if needed, connects that CLI to it the first time, opens the worker's checkout and starts the CLI
 with the prompt that joins the hub. Then:
 
-- the board shows three columns (Not started, In progress, Done) and a card per worker with what it is doing now;
-  drag a task to a column to change it, or onto a worker to give it to them: the hub sends the worker its prompt;
+- `http://127.0.0.1:4747/` is the checklist page, live: a card per agent on top (working, waiting, idle, its task
+  and current step), and the checklist's status and worker menus apply at once: picking a worker sends the prompt;
 - the lead and the workers message each other, and a worker that finished waits for its next instruction instead of
   waiting for you to paste one;
 - before editing a file an agent locks it; anyone else who needs that file waits a few seconds for the release.

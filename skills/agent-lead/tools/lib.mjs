@@ -155,6 +155,16 @@ export function buildPage() {
   const prompts = abs('.agent-lead/prompts.json')
   run('node', [path.join(toolsDir, 'prompts.mjs'), '--json', prompts])
   if (existsSync(prompts)) args.push('--prompts', prompts)
+  // The team strip: the hub's latest snapshot, while the hub runs (the hub keeps it in the shared .git folder).
+  const common = run('git', ['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout?.trim()
+  const team = common && path.join(common, 'agent-lead-team.json')
+  if (team && existsSync(team)) {
+    try {
+      const hub = JSON.parse(readFileSync(path.join(common, 'agent-lead-hub.json'), 'utf8'))
+      process.kill(hub.pid, 0)
+      args.push('--agents', team)
+    } catch {}
+  }
   const r = run('node', args)
   try {
     return JSON.parse(r.stdout.trim().split('\n').pop())

@@ -6,6 +6,8 @@
 //   node plan-page.mjs <plan.md> [out.html] [--title "Project plan"] [--lede "One sentence."] [--sections "<regex>"]
 //                      [--prompts prompts.json]   worker prompts from tools/prompts.mjs: shown at each task with a
 //                                                 Copy button, and in a "Workers" panel at the top (who does what)
+//                      [--agents team.json]       the team strip (team-view.mjs): one card per agent, as of the snapshot;
+//                                                 served by the hub, the page follows the team live
 //
 // The board (board-view.mjs): published with the db and user capabilities, the page lets the owner set each task's
 // status and pick the worker for each brief. The page saves those changes in its db; tools/board.mjs applies them to
@@ -20,6 +22,7 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { boardClient, boardView } from './board-view.mjs'
+import { teamClient, teamView } from './team-view.mjs'
 import { keyFor, planKeys } from './tools/keys.mjs'
 
 const args = process.argv.slice(2)
@@ -31,6 +34,7 @@ const titleArg = flag('--title')
 const ledeArg = flag('--lede')
 const sectionsArg = flag('--sections')
 const promptsArg = flag('--prompts')
+const agentsArg = flag('--agents')
 const [src, out = src?.replace(/\.md$/i, '') + '.html'] = args
 if (!src) {
   console.error('usage: node plan-page.mjs <plan.md> [out.html] [--title "…"] [--lede "…"] [--sections "<regex>"]')
@@ -308,7 +312,15 @@ const panelHtml = briefs.length ? `<section class="panel" id="workers" aria-labe
 const attention = V.issuesHtml(VIEW)
 const attentionHtml = `<section class="attention" id="attention" aria-label="Needs attention"${attention ? '' : ' hidden'}>${attention}</section>`
 const openBriefs = VIEW.briefs.filter((b) => b.state !== 'done').length
-const clientCode = `(${String(boardClient)})((${String(boardView)})())`
+const clientCode = `(${String(teamClient)})((${String(teamView)})());\n(${String(boardClient)})((${String(boardView)})())`
+let TEAM = null
+if (agentsArg) {
+  try {
+    TEAM = JSON.parse(readFileSync(agentsArg, 'utf8'))
+  } catch {}
+}
+const teamHtml = TEAM && TEAM.agents && TEAM.agents.length ? teamView().html(TEAM, { live: false, now: TEAM.at }) : ''
+const teamSection = `<section class="team" id="team" aria-label="Team"${teamHtml ? '' : ' hidden'}>${teamHtml}</section>`
 if (/<\/script|<!--/i.test(clientCode)) throw new Error('board-view.mjs must not contain "</script" or "<!--"')
 
 const name = docTitle ?? basename(src)
@@ -451,6 +463,42 @@ details.pdet > summary:focus-visible { outline: 2px solid var(--accent); outline
 .copy:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .prompt pre { margin: 0; padding: 8px 10px; font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 .dot.done { background: var(--done); } .dot.partial { background: var(--partial); } .dot.todo { box-shadow: inset 0 0 0 1.5px var(--todo); }
+/* The team strip (team-view.mjs): one card per agent, the lead first. */
+.team { display: grid; gap: 10px; }
+.t-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
+.t-top h2 { margin: 0; }
+.t-top .muted { font-size: 13px; } .t-top a { color: var(--accent); overflow-wrap: anywhere; }
+.t-live { display: inline-flex; align-items: center; gap: 6px; font: 600 12px/1 var(--font-body); color: var(--done); }
+.t-live i { width: 8px; height: 8px; border-radius: 50%; background: var(--done); animation: t-pulse 2s ease-in-out infinite; }
+@keyframes t-pulse { 50% { opacity: .35; } }
+.t-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 10px; }
+.t-card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; gap: 6px; align-content: start; border-top: 3px solid var(--todo); }
+.t-card.working { border-top-color: var(--accent); } .t-card.waiting, .t-card.idle { border-top-color: var(--done); }
+.t-card.blocked, .t-card.reported { border-top-color: var(--partial); } .t-card.offline { opacity: .72; }
+.t-card.t-lead { background: linear-gradient(var(--accent-soft), var(--surface) 70%); }
+.t-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.t-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--todo); flex: none; }
+.working .t-dot { background: var(--accent); } .waiting .t-dot, .idle .t-dot { background: var(--done); } .blocked .t-dot, .reported .t-dot { background: var(--partial); }
+.t-name { margin: 0; font: 600 15px/1.2 var(--font-body); letter-spacing: 0; text-transform: none; color: var(--ink); }
+.t-cli { font: 500 11px/1 var(--font-mono); color: var(--muted); background: var(--sunken); padding: 3px 6px; border-radius: 5px; }
+.t-state { margin-inline-start: auto; font: 600 11.5px/1.2 var(--font-body); color: var(--muted); background: var(--todo-soft); padding: 4px 8px; border-radius: 99px; }
+.working .t-state { color: var(--accent); background: var(--accent-soft); } .waiting .t-state, .idle .t-state { color: var(--done); background: var(--done-soft); }
+.blocked .t-state, .reported .t-state { color: var(--partial); background: var(--partial-soft); }
+.t-task { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 0; align-items: baseline; font-weight: 500; overflow-wrap: anywhere; }
+.t-none { color: var(--muted); font-weight: 400; font-size: 13.5px; }
+.t-doing { margin: 0; font-size: 13.5px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.t-meta { margin: 0; display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 12px; color: var(--muted); }
+.t-lock { color: var(--partial); } .t-unread { color: var(--accent); font-weight: 500; }
+.t-msg > summary { cursor: pointer; font: 500 12.5px/1.4 var(--font-body); color: var(--accent); width: max-content; }
+.t-msg > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.t-send { display: grid; gap: 6px; margin-top: 6px; }
+.t-send textarea { font: 15px/1.4 var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; resize: vertical; min-height: 64px; }
+.t-send textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.t-send button { justify-self: end; min-height: 36px; font: 500 13px/1 var(--font-body); color: var(--surface); background: var(--accent); border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+.t-send button:disabled { opacity: .6; cursor: default; }
+.t-note { margin: 0; font-size: 13px; color: var(--partial); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .t-live i { animation: none; } }
 /* The board: the owner's status and worker menus, and the bar that lists changes waiting for the lead. */
 .chip-sel, .dot-sel, .wsel { appearance: none; -webkit-appearance: none; border: 0; border-radius: 5px; cursor: pointer; max-width: 100%;
   background-repeat: no-repeat; background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%);
@@ -495,6 +543,7 @@ footer { color: var(--muted); font-size: 13px; }
 <h1>${esc(name)}</h1>
 ${lede ? `<p class="lede">${inline(lede)}</p>` : ''}
 </header>
+${teamSection}
 <div id="pending" class="pending-bar" role="status" aria-live="polite" hidden></div>
 ${attentionHtml}
 <section class="overview" aria-label="Progress">
@@ -508,6 +557,7 @@ ${sectionHtml}
 </div>
 <footer>Generated from <code>${esc(basename(src))}</code>. Items fold away when done; open a card to see its finished work.</footer>
 </main>
+<script type="application/json" id="team-data">${JSON.stringify(TEAM ?? { at: 0, agents: [] }).replace(/</g, '\\u003c')}</script>
 <script type="application/json" id="board-data">${JSON.stringify(BOARD).replace(/</g, '\\u003c')}</script>
 <script>
 ${clientCode}
