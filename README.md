@@ -207,8 +207,16 @@ For several workers at once, start the hub in the lead checkout:
 node <skill>/tools/hub.mjs start --background    # board at http://127.0.0.1:4747/
 ```
 
-Every agent (Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode, Cursor, Amp, …) connects to it over MCP
-(`hub.mjs connect` prints the settings). Then:
+Then open each worker with one command, in any terminal, every time (new tab, restart, or another CLI when one
+runs out of quota):
+
+```
+agent-lead-hub 1 codex      # worker-1 in Codex; also vibe, devin, claude, gemini, qwen, opencode, cursor-agent
+agent-lead-hub 1            # worker-1 again, in the CLI it used last
+```
+
+It starts the hub if needed, connects that CLI to it the first time, opens the worker's checkout and starts the CLI
+with the prompt that joins the hub. Then:
 
 - the board shows three columns (Not started, In progress, Done) and a card per worker with what it is doing now;
   drag a task to a column to change it, or onto a worker to give it to them: the hub sends the worker its prompt;

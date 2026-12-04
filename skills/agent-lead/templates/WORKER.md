@@ -34,7 +34,7 @@ in `$AGENT_LEAD_PORT` for your dev server when it is set. Take a lock (`lock.mjs
 
 ## The hub (when the project runs one)
 When your session has the `agent-lead-hub` MCP tools, the lead, the owner and the other workers are connected live:
-- `hub_whoami` first. `hub_status` when you start the task and at each step (task key + one line of what you do).
+- `hub_join` with your name first (the owner's prompt names you; `hub_whoami` after that) and do what its `next` says. `hub_status` when you start the task and at each step (task key + one line of what you do).
 - Before editing a file: `hub_lock` with its repo-relative path. If another agent holds it, the call waits and then
   gives it to you. Edit, then `hub_unlock` at once: a lock is for seconds, not for the task. If the answer lists
   `alsoChangedBy`, another checkout changed that file too: keep your edit small and mention it in the report.

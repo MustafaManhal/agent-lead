@@ -12,6 +12,7 @@
 //   node <tools>/hub.mjs send <to> <text…> [--as lead]        a message from the command line
 //   node <tools>/hub.mjs release <agent>                      drop every lock an agent holds (land.mjs does this)
 //   node <tools>/hub.mjs install-shim                         ~/.claude/agent-runs/agent-lead-hub (setup.sh runs it)
+//   agent-lead-hub worker <name|N> <cli> [args]               open a worker: its checkout, its CLI, the join prompt
 // Runtime files live in the repository's shared .git folder, so every worktree finds the same hub:
 // agent-lead-hub.json (port, pid, root) and agent-lead-hub-state.json (agents, messages, locks).
 import { spawn, spawnSync } from 'node:child_process'
@@ -32,6 +33,8 @@ const VERSION = (() => {
   }
 })()
 const SHIM = path.join(homedir(), '.claude/agent-runs/agent-lead-hub')
+// Every running hub on this machine, so an agent started outside a project checkout still finds its hub.
+const HUBS = path.join(homedir(), '.claude/agent-runs/agent-lead-hubs.json')
 const DEFAULT_PORT = 4747
 
 // ---- Small helpers that need no project ------------------------------------------------------------------------
@@ -93,14 +96,58 @@ export function runningHub(common) {
   return r && alive(r.pid) ? r : null
 }
 
-/** Who an agent in `toplevel` is: a registered worker's name, "lead" in the hub's own checkout, else the folder name. */
-export function agentFor(toplevel, common, hubRoot = null) {
+/** A registered worker's name for `toplevel`, or "lead" in the hub's own checkout; null otherwise. */
+export function knownAgent(toplevel, common, hubRoot = null) {
   const me = real(toplevel)
   const w = workersOf(common).find((x) => real(x.path) === me)
   if (w) return w.name
   const root = hubRoot ?? readJson(runtimeFile(common))?.root ?? readJson(stateFile(common))?.root
   if (root && real(root) === me) return 'lead'
-  return path.basename(toplevel).replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 40) || 'agent'
+  return null
+}
+
+/** Who an agent in `toplevel` is: knownAgent, else the folder name. */
+export function agentFor(toplevel, common, hubRoot = null) {
+  return knownAgent(toplevel, common, hubRoot) ?? (path.basename(toplevel).replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 40) || 'agent')
+}
+
+/** "1" or "w1" means worker-1; anything else is kept as given. */
+export function agentName(n) {
+  const s = String(n ?? '').trim()
+  const m = /^(?:w|worker-?)?(\d{1,3})$/i.exec(s)
+  return m ? `worker-${Number(m[1])}` : s
+}
+
+/** The running hubs on this machine: [{ common, port, pid, root }]. */
+export function liveHubs() {
+  const all = readJson(HUBS) ?? {}
+  return Object.entries(all)
+    .map(([common, h]) => ({ common, ...h }))
+    .filter((h) => h.pid && alive(h.pid) && runningHub(h.common)?.pid === h.pid)
+}
+function registerHub(common, entry) {
+  try {
+    mkdirSync(path.dirname(HUBS), { recursive: true })
+    const all = readJson(HUBS) ?? {}
+    if (entry) all[common] = entry
+    else delete all[common]
+    for (const [c, h] of Object.entries(all)) if (!h?.pid || !alive(h.pid)) delete all[c]
+    const tmp = `${HUBS}.${process.pid}`
+    writeFileSync(tmp, JSON.stringify(all, null, 1))
+    renameSync(tmp, HUBS)
+  } catch {}
+}
+
+/**
+ * The project an agent belongs to: the checkout around `dir` when the project has a hub (or workers); otherwise the
+ * one running hub that knows `name` (or the only running hub).
+ */
+export function projectFor(dir, name = null) {
+  const repo = dir ? repoOf(dir) : null
+  if (repo && (existsSync(runtimeFile(repo.common)) || existsSync(path.join(repo.common, 'agent-lead-workers.json')))) return repo
+  const hubs = liveHubs()
+  const pick = (name && hubs.find((h) => name === 'lead' || workersOf(h.common).some((w) => w.name === name))) || (hubs.length === 1 ? hubs[0] : null)
+  return pick ? { toplevel: pick.root, common: pick.common } : null
 }
 
 // ---- MCP tools -------------------------------------------------------------------------------------------------
@@ -112,6 +159,11 @@ const obj = (properties = {}, required = []) => ({ type: 'object', properties, r
 const READ = { readOnlyHint: true, openWorldHint: false }
 
 export const TOOLS = [
+  {
+    name: 'hub_join',
+    description: 'Join the hub as the agent the owner named (for example "worker-1"). Call it first when your prompt names you. Returns the same as hub_whoami, including "next": what to do now.',
+    inputSchema: obj({ agent: str('Your hub name, for example "worker-1" (or just "1").') }, ['agent']),
+  },
   { name: 'hub_whoami', description: 'Your name, role, checkout and dev-server port on the hub, the hub rules, and your current task.', inputSchema: obj(), annotations: READ },
   {
     name: 'hub_status',
@@ -383,10 +435,32 @@ async function startServer(args) {
     const me = touch(agent)
     const lead = me.role === 'lead'
     switch (name) {
+      case 'hub_join':
       case 'hub_whoami': {
+        if (name === 'hub_join' && a.agent && agentName(a.agent) !== agent) return fail(`This connection is already "${agent}" (its URL or checkout names it). Use a connection for ${agentName(a.agent)} instead.`)
         const w = registryInfo(agent)
         const mine = computeBoard().tasks.filter((t) => t.worker === agent && t.briefState && t.briefState !== 'done')
-        return ok({ agent, role: me.role, checkout: me.checkout ?? w?.path ?? null, devPort: w?.port ?? null, hub: `http://127.0.0.1:${server.address().port}/`, myTasks: mine.map((t) => ({ key: t.key, title: t.title, brief: t.brief, round: t.round, prompt: promptFor(t, agent) })), rules: RULES })
+        // Only work the lead or the owner gave (an instruction for it) or that this agent already started: an idle
+        // worker waits for instructions, even when the plan suggests its next task.
+        // An instruction counts until this agent reports that task (a review round needs a new one).
+        const given = (t) => {
+          const reported = Math.max(0, ...hub.messages.filter((m) => m.from === agent && m.kind === 'report' && m.task === t.key).map((m) => m.at))
+          return (me.task === t.key && me.state === 'working') || hub.messages.some((m) => m.to === agent && m.kind === 'instruction' && m.task === t.key && m.at > reported)
+        }
+        const todo = mine.find((t) => (t.briefState === 'round' || t.briefState === 'ready') && given(t))
+        const waiting = mine.find((t) => t.briefState === 'report')
+        const unread = hub.unread(agent).length
+        const wait = `then hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, again and again, until an instruction arrives; then do it.`
+        const next = me.role === 'lead'
+          ? `You are the lead. hub_inbox for reports and questions${unread ? ` (${unread} unread)` : ''}, hub_agents for everyone.`
+          : unread
+            ? `You have ${unread} unread message(s): hub_inbox now and follow the newest instruction.`
+            : todo
+              ? `Do ${todo.key} now (round ${todo.round ?? 1}): follow its prompt below. hub_status with task "${todo.key}" when you start.`
+              : waiting
+                ? `Your report for ${waiting.key} waits for the lead's review. Do not change code. hub_status with state "reported" and task "${waiting.key}", ${wait}`
+                : `No task for you yet. hub_status with state "idle", ${wait}`
+        return ok({ agent, role: me.role, next, checkout: me.checkout ?? w?.path ?? null, devPort: w?.port ?? null, hub: `http://127.0.0.1:${server.address().port}/`, myTasks: mine.map((t) => ({ key: t.key, title: t.title, brief: t.brief, round: t.round, state: t.briefState, prompt: todo && t.key === todo.key ? promptFor(t, agent) : undefined })), rules: RULES })
       }
       case 'hub_status': {
         const a2 = hub.setStatus(agent, a)
@@ -604,12 +678,14 @@ async function startServer(args) {
     tryPort()
   })
   writeFileSync(runtimeFile(common), JSON.stringify({ port, pid: process.pid, root, startedAt: new Date().toISOString(), version: VERSION }, null, 1))
+  registerHub(common, { port, pid: process.pid, root, project: path.basename(path.basename(common) === '.git' ? path.dirname(common) : root) })
   save()
   setInterval(() => hub.reap(), 15_000).unref()
   const stop = () => {
     try {
       if (readJson(runtimeFile(common))?.pid === process.pid) writeFileSync(runtimeFile(common), JSON.stringify({ stopped: true, root }))
     } catch {}
+    registerHub(common, null)
     writeFileSync(stateFile(common), JSON.stringify(hub))
     process.exit(0)
   }
@@ -623,10 +699,16 @@ async function startServer(args) {
 
 async function stdio(args) {
   const repoDir = opt(args, '--repo', process.cwd())
-  const named = opt(args, '--agent', process.env.AGENT_LEAD_AGENT ?? null)
-  const repo = repoOf(repoDir)
+  // The name: --agent, $AGENT_LEAD_AGENT, the checkout this runs in, or hub_join later (some CLIs start MCP servers
+  // outside the project, so the same plain config works in every CLI and every checkout).
+  let named = opt(args, '--agent', process.env.AGENT_LEAD_AGENT ?? null)
+  named = named ? agentName(named) : null
+  let repo = projectFor(repoDir, named)
+  if (!named && repo) {
+    const r0 = repoOf(repoDir)
+    if (r0 && r0.common === repo.common) named = knownAgent(r0.toplevel, r0.common)
+  }
   const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`)
-  const agent = () => named ?? (repo ? agentFor(repo.toplevel, repo.common) : 'agent')
   async function hubPort() {
     if (!repo) return null
     let r = runningHub(repo.common)
@@ -646,10 +728,11 @@ async function stdio(args) {
   async function forward(msg) {
     const port = await hubPort()
     if (!port) throw new Error('hub not running')
-    const res = await fetch(`http://127.0.0.1:${port}/mcp/${encodeURIComponent(agent())}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(msg) })
+    const res = await fetch(`http://127.0.0.1:${port}/mcp/${encodeURIComponent(named)}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(msg) })
     if (res.status === 202) return null
     return res.json()
   }
+  const toolError = (id, text) => out({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text }] } })
   const rl = readline.createInterface({ input: process.stdin })
   rl.on('line', async (line) => {
     if (!line.trim()) return
@@ -663,11 +746,23 @@ async function stdio(args) {
     if (!method || method.startsWith('notifications/')) return
     // Answer the handshake here so the CLI connects even while the hub is down; tool calls go to the hub.
     if (method === 'initialize') {
-      forward(msg).catch(() => {})
-      return out({ jsonrpc: '2.0', id, result: { protocolVersion: ['2025-06-18', '2025-03-26', '2024-11-05'].includes(params?.protocolVersion) ? params.protocolVersion : '2025-06-18', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'agent-lead-hub', version: VERSION }, instructions: `${RULES}\n\nYou are "${agent()}".` } })
+      if (named) forward(msg).catch(() => {})
+      const who = named ? `You are "${named}".` : 'You have no hub name yet: call hub_join with the name the owner gave you (for example "worker-1").'
+      return out({ jsonrpc: '2.0', id, result: { protocolVersion: ['2025-06-18', '2025-03-26', '2024-11-05'].includes(params?.protocolVersion) ? params.protocolVersion : '2025-06-18', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'agent-lead-hub', version: VERSION }, instructions: `${RULES}\n\n${who}` } })
     }
     if (method === 'tools/list') return out({ jsonrpc: '2.0', id, result: { tools: TOOLS } })
     if (method === 'ping') return out({ jsonrpc: '2.0', id, result: {} })
+    if (method === 'tools/call' && params?.name === 'hub_join') {
+      const want = agentName(params.arguments?.agent)
+      if (!/^[A-Za-z0-9_-]{1,40}$/.test(want)) return toolError(id, 'agent: your hub name, for example "worker-1"')
+      // The owner's name wins over the checkout's: a CLI may have started in the wrong folder.
+      named = want
+      if (!repo || (want !== 'lead' && !workersOf(repo.common).some((w) => w.name === want))) repo = projectFor(null, want) ?? repo
+      if (!repo) return toolError(id, 'No agent-lead hub is running on this machine. Ask the lead to start it: hub.mjs start --background in the lead checkout.')
+      msg = { ...msg, params: { ...params, arguments: { agent: want } } }
+    } else if (method === 'tools/call' && !named) {
+      return toolError(id, 'Call hub_join first with your hub name (for example "worker-1"); your prompt names you.')
+    }
     try {
       const r = await forward(msg)
       if (r) out(r)
@@ -677,6 +772,125 @@ async function stdio(args) {
         : { jsonrpc: '2.0', id, error: { code: -32000, message: 'hub not running' } })
     }
   })
+}
+
+// ---- Start a worker: its checkout, its CLI, and the one prompt that joins the hub ----------------------------
+
+/** How each CLI takes a first prompt that starts an interactive session. */
+export const CLI_PROMPT = {
+  claude: (p) => [p],
+  codex: (p) => [p],
+  vibe: (p) => [p],
+  devin: (p) => ['--', p],
+  gemini: (p) => ['-i', p],
+  qwen: (p) => ['-i', p],
+  opencode: (p) => ['--prompt', p],
+  'cursor-agent': (p) => [p],
+}
+
+export const joinPrompt = (name) =>
+  `You are ${name} on the agent-lead hub. Call the hub_join tool with agent "${name}". It returns the rules and a "next" line: do exactly what "next" says, and keep following the hub rules until the lead says stop.`
+
+/**
+ * Makes sure `cli` has the hub as a user-level MCP server with no name in it (the name comes from the checkout or
+ * hub_join). Adds it the first time and replaces an older entry pinned to one agent. Returns a line to print, or null.
+ */
+export function ensureCli(cli, dir, run = spawnSync) {
+  const sh = (cmd, a) => run(cmd, a, { cwd: dir, encoding: 'utf8', timeout: 30_000 })
+  const text = (r) => `${r?.stdout ?? ''}${r?.stderr ?? ''}`
+  const good = (t) => t.includes('agent-lead-hub') && !t.includes('--agent') && /stdio/.test(t)
+  const cmd = existsSync(SHIM) ? SHIM : null
+  if (!cmd) return 'note: run setup (hub.mjs install-shim) so the CLIs can start the hub bridge'
+  let have
+  switch (cli) {
+    case 'vibe': {
+      const conf = path.join(process.env.VIBE_HOME ?? path.join(homedir(), '.vibe'), 'config.toml')
+      const t = existsSync(conf) ? readFileSync(conf, 'utf8') : ''
+      const block = t.split(/\n(?=\[)/).find((b) => /name\s*=\s*"agent-lead-hub"/.test(b)) ?? ''
+      if (block && !block.includes('--agent')) return null
+      if (block) sh('vibe', ['mcp', 'remove', 'agent-lead-hub'])
+      have = sh('vibe', ['mcp', 'add', 'agent-lead-hub', '--transport', 'stdio', '--command', cmd, '--arg=stdio', '--tool-timeout-sec', '90'])
+      break
+    }
+    case 'codex':
+    case 'devin':
+    case 'claude': {
+      const t = text(sh(cli, ['mcp', 'get', 'agent-lead-hub']))
+      if (good(t)) return null
+      if (t.includes('--agent')) sh(cli, cli === 'codex' ? ['mcp', 'remove', 'agent-lead-hub'] : ['mcp', 'remove', '-s', 'user', 'agent-lead-hub'])
+      have = sh(cli, cli === 'codex' ? ['mcp', 'add', 'agent-lead-hub', '--', cmd, 'stdio'] : ['mcp', 'add', '-s', 'user', 'agent-lead-hub', '--', cmd, 'stdio'])
+      break
+    }
+    case 'gemini':
+    case 'qwen': {
+      if (text(sh(cli, ['mcp', 'list'])).includes('agent-lead-hub')) return null
+      have = sh(cli, ['mcp', 'add', '-s', 'user', 'agent-lead-hub', cmd, 'stdio'])
+      break
+    }
+    default:
+      return `note: connect ${cli} to the hub once by hand (hub.mjs connect prints the setting)`
+  }
+  return have?.status === 0 ? `✔ ${cli} is now connected to the hub (once; every worker shares this setting)` : `could not add the hub to ${cli}: ${text(have).trim().split('\n').pop()}`
+}
+
+/** The hub for `repo`, started in the lead checkout when it is not running. */
+async function ensureHub(repo) {
+  let r = runningHub(repo.common)
+  if (r) return r
+  const last = readJson(stateFile(repo.common))?.root ?? readJson(runtimeFile(repo.common))?.root ?? repo.toplevel
+  const log = openSync(path.join(repo.common, 'agent-lead-hub.log'), 'a')
+  spawn(process.execPath, [fileURLToPath(import.meta.url), 'start', '--root', last], { detached: true, stdio: ['ignore', log, log] }).unref()
+  for (let i = 0; i < 50; i++) {
+    await new Promise((res) => setTimeout(res, 100))
+    r = runningHub(repo.common)
+    if (r) return r
+  }
+  return null
+}
+
+async function startWorker(args) {
+  const dry = flag(args, '--print')
+  const repoArg = opt(args, '--repo', null)
+  const [who, ...rest] = args
+  let cli = rest.shift() ?? null
+  if (!who) throw new Error('usage: agent-lead-hub <worker number or name> [cli] [cli args…]   e.g. agent-lead-hub 1 codex')
+  const name = agentName(who)
+  const repo = projectFor(repoArg ?? process.cwd(), name)
+  if (!repo) throw new Error('no project found: run this inside the project, pass --repo <checkout>, or start the hub first')
+  const hub = runningHub(repo.common)
+  const w = workersOf(repo.common).find((x) => x.name === name)
+  const dir = w?.path ?? (name === 'lead' ? (hub?.root ?? repo.toplevel) : null)
+  if (!dir) throw new Error(`${name} is not a registered worker here (${workersOf(repo.common).map((x) => x.name).join(', ') || 'none'}); add one with worker.mjs add`)
+  const prompt = joinPrompt(name)
+  const lastFile = path.join(homedir(), '.claude/agent-runs/agent-lead-hub-clis.json')
+  const lastCli = readJson(lastFile) ?? {}
+  if (!cli && lastCli[name]) cli = lastCli[name]
+  else if (cli && !dry) {
+    try {
+      writeFileSync(lastFile, JSON.stringify({ ...lastCli, [name]: cli }, null, 1))
+    } catch {}
+  }
+  const base = cli ? path.basename(cli) : null
+  const argv = base && CLI_PROMPT[base] ? [...rest, ...CLI_PROMPT[base](prompt)] : rest
+  const env = { ...process.env, AGENT_LEAD_AGENT: name, ...(w?.port ? { AGENT_LEAD_PORT: String(w.port) } : {}) }
+  if (!base || !CLI_PROMPT[base]) {
+    spawnSync('pbcopy', { input: prompt })
+    console.log(`${name}: ${dir}${w?.port ? ` (dev port ${w.port})` : ''}\nPaste this first (copied to the clipboard):\n\n${prompt}\n`)
+  }
+  if (dry) return console.log(JSON.stringify({ name, dir, cli: cli ?? null, argv, hub: hub ? `http://127.0.0.1:${hub.port}/` : null }))
+  const live = hub ?? (await ensureHub(repo))
+  if (!cli) return
+  const note = ensureCli(base, dir)
+  if (note) console.log(note)
+  console.log(`${name} in ${dir} with ${base}${live ? ` · board http://127.0.0.1:${live.port}/` : ' · the hub did not start (see agent-lead-hub.log)'}`)
+  // The CLI owns the terminal; this process only waits for it (Ctrl-C goes to the CLI).
+  for (const sig of ['SIGINT', 'SIGQUIT', 'SIGTSTP']) process.on(sig, () => {})
+  const child = spawn(cli, argv, { cwd: dir, stdio: 'inherit', env })
+  child.on('error', (e) => {
+    console.error(`could not start ${cli}: ${e.message}`)
+    process.exit(127)
+  })
+  child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)))
 }
 
 // ---- Commands --------------------------------------------------------------------------------------------------
@@ -707,11 +921,30 @@ async function main() {
     return
   }
   if (cmd === 'stdio') return stdio(args)
+  if (cmd === 'worker') return startWorker(args)
+  // Short form: agent-lead-hub 1 codex (or w1, worker-1, lead); with no CLI, the one this agent used last.
+  if (cmd && (/^worker-\d+$/.test(agentName(cmd)) || cmd === 'lead')) return startWorker([cmd, ...args])
   if (cmd === 'install-shim') {
     mkdirSync(path.dirname(SHIM), { recursive: true })
     writeFileSync(SHIM, `#!/bin/sh\n# agent-lead hub (installed by setup.sh for agent-lead ${VERSION})\nexec node "${fileURLToPath(import.meta.url)}" "$@"\n`)
     chmodSync(SHIM, 0o755)
-    return console.log(`✔ installed ${SHIM}`)
+    console.log(`✔ installed ${SHIM}`)
+    // Also on the PATH when ~/.local/bin is there, so `agent-lead-hub worker 1 codex` works from any terminal.
+    const bin = path.join(homedir(), '.local/bin')
+    const link = path.join(bin, 'agent-lead-hub')
+    const onPath = (process.env.PATH ?? '').split(':').some((d) => d && real(d) === real(bin))
+    if (existsSync(bin) && onPath) {
+      let ours = !existsSync(link)
+      try {
+        ours ||= readFileSync(link, 'utf8').includes('agent-lead hub')
+      } catch {}
+      if (ours) {
+        writeFileSync(link, `#!/bin/sh\n# agent-lead hub (installed by setup.sh)\nexec "${SHIM}" "$@"\n`)
+        chmodSync(link, 0o755)
+        console.log(`✔ installed ${link}`)
+      }
+    }
+    return
   }
   const repo = repoOf(opt(args, '--repo', process.cwd()))
   if (!repo) throw new Error('not inside a git repository')
@@ -747,21 +980,27 @@ async function main() {
     return console.log(JSON.stringify(await api('/api/release', { agent: args[0] })))
   }
   if (cmd === 'connect') {
-    const agent = args[0] ?? agentFor(repo.toplevel, repo.common, r?.root)
+    const agent = args[0] ? agentName(args[0]) : agentFor(repo.toplevel, repo.common, r?.root)
     const line = commandLine()
+    const esc = line.replaceAll('"', '\\"')
     const port = r?.port ?? DEFAULT_PORT
-    console.log(`Connect an agent to the hub. Each one is named by its checkout (here: "${agent}"); add --agent <name> to force a name.
+    console.log(`Connect each CLI to the hub ONCE, at user level. The setting has no name in it, so the same CLI can be any
+worker: it is named by the checkout it runs in, or by hub_join (the prompt from "agent-lead-hub worker" calls it).
 
-Any CLI with HTTP MCP: url http://127.0.0.1:${port}/mcp/${agent}
-Any CLI with stdio MCP: command ${line} stdio   (run from the agent's checkout)
+Mistral Vibe:     vibe mcp add agent-lead-hub --transport stdio --command ${line} --arg=stdio --tool-timeout-sec 90
+Devin CLI:        devin mcp add -s user agent-lead-hub -- ${line} stdio
+Codex:            codex mcp add agent-lead-hub -- ${line} stdio
+Claude Code:      claude mcp add -s user agent-lead-hub -- ${line} stdio   (or the project's committed .mcp.json)
+Gemini / Qwen:    ~/.gemini|~/.qwen settings.json  "mcpServers": {"agent-lead-hub": {"command": "${esc}", "args": ["stdio"]}}
+Cursor:           ~/.cursor/mcp.json  {"mcpServers": {"agent-lead-hub": {"command": "${esc}", "args": ["stdio"]}}}
+OpenCode:         opencode.json  "mcp": {"agent-lead-hub": {"type": "local", "command": ["${esc}", "stdio"]}}
+Amp:              settings.json  "amp.mcpServers": {"agent-lead-hub": {"command": "${esc}", "args": ["stdio"]}}
+HTTP only:        http://127.0.0.1:${port}/mcp/${agent}   (the URL names the agent)
 
-Claude Code (in the checkout):   claude mcp add agent-lead-hub -- ${line} stdio
-   or commit .mcp.json: {"mcpServers":{"agent-lead-hub":{"command":"sh","args":["-c","exec \\"$HOME/.claude/agent-runs/agent-lead-hub\\" stdio"]}}}
-Codex:                           codex mcp add agent-lead-hub -- ${line} stdio
-Gemini CLI / Qwen Code:          settings.json  "mcpServers": {"agent-lead-hub": {"command": "sh", "args": ["-c", "exec ${line.replaceAll('"', '\\"')} stdio"]}}
-Cursor (.cursor/mcp.json):       {"mcpServers": {"agent-lead-hub": {"url": "http://127.0.0.1:${port}/mcp/${agent}"}}}
-OpenCode (opencode.json):        "mcp": {"agent-lead-hub": {"type": "remote", "url": "http://127.0.0.1:${port}/mcp/${agent}"}}
-Amp (settings.json):             "amp.mcpServers": {"agent-lead-hub": {"url": "http://127.0.0.1:${port}/mcp/${agent}"}}
+Then, every time (new tab, after a restart, or another CLI when one runs out of quota):
+  agent-lead-hub worker 1 codex      opens worker-1's checkout in Codex and joins the hub as worker-1
+  agent-lead-hub worker 2 devin      (vibe, devin, codex, claude, gemini, qwen, opencode, cursor-agent; any other CLI
+                                      starts in the checkout with the join prompt on the clipboard)
 ${r ? '' : '\n(The hub is not running yet: node <tools>/hub.mjs start --background in the lead checkout.)'}`)
     return
   }

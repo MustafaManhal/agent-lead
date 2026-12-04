@@ -26,11 +26,12 @@ Write the full path into the project's LEAD.md and briefs (section 4, Commands),
 | --- | --- |
 | `hub.mjs start [--background] [--port n]` | One local server per project (lead checkout): MCP for every agent at `/mcp/<agent>`, the owner's live board at `/`. Port 4747 or `config.hub.port`. |
 | `hub.mjs status` / `stop` | Every agent on one line (state, task, doing, locks, unread) / stop the server. |
-| `hub.mjs stdio [--agent n]` | MCP over stdio for CLIs without HTTP MCP; the agent name comes from the checkout. Installed as `~/.claude/agent-runs/agent-lead-hub`. |
+| `hub.mjs stdio [--agent n]` | MCP over stdio; the agent name comes from `hub_join`, the checkout, or `--agent`. Installed as `~/.claude/agent-runs/agent-lead-hub`. |
+| `agent-lead-hub <n> [cli]` (= `hub.mjs worker`) | Open worker n: start the hub if down, connect the CLI once (user-level, no name in it), start the CLI in the worker's checkout with the join prompt. No CLI: the one it used last. `--print` shows the command. |
 | `hub.mjs connect [agent]` | The MCP settings for Claude Code, Codex, Gemini, Qwen, Cursor, OpenCode and Amp. |
 | `hub.mjs send <to> <text> [--as lead]` / `release <agent>` | A message from the shell / drop an agent's locks (`land.mjs` does it after a merge). |
 
-MCP tools: `hub_whoami`, `hub_status`, `hub_agents`, `hub_send`, `hub_inbox` (waits up to 55 s), `hub_lock`
+MCP tools: `hub_join` (name yourself; returns `next`), `hub_whoami`, `hub_status`, `hub_agents`, `hub_send`, `hub_inbox` (waits up to 55 s), `hub_lock`
 (all-or-none, waits for a release), `hub_unlock`, `hub_locks`, `hub_board`, `hub_history`, `hub_report`, and for the
 lead `hub_assign` and `hub_move`. `hooks/hub-guard.mjs` (Claude Code) refuses an edit to a file another agent holds
 and mentions unread messages after each tool.

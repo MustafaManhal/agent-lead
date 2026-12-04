@@ -39,16 +39,32 @@ keeps its state in the repository's shared `.git` folder (`agent-lead-hub.json`,
 every worktree finds it, and it survives a restart. A worker's stdio bridge restarts the hub in the lead checkout if
 it is down.
 
-## Connect each agent (once per agent)
+## Open a worker: one command, every time
 
-An agent's hub name comes from its checkout: a registered worker's name (`worker.mjs`), `lead` in the hub's own
-checkout. `--agent <name>` overrides it.
+```
+agent-lead-hub 1 codex        # worker-1 in Codex
+agent-lead-hub 2 devin        # worker-2 in Devin CLI
+agent-lead-hub 3 vibe         # worker-3 in Mistral Vibe
+agent-lead-hub 1              # worker-1 again, in the CLI it used last
+```
 
-- **Claude Code**: commit `.mcp.json` to the project (every worktree gets it):
+Run it in any terminal: after a restart, a closed tab, or to move a worker to another CLI when one runs out of quota.
+It starts the hub if it is down, connects that CLI to the hub the first time (a user-level MCP setting with no name
+in it, so one CLI can be any worker), opens the worker's checkout and starts the CLI with one prompt: join the hub
+as that worker and do what `hub_join` says next. `next` is the task the lead or the owner gave and the worker has
+not reported yet, or "wait": an idle worker never picks its own task. Supported: vibe, devin, codex, claude,
+gemini, qwen, opencode, cursor-agent; another CLI starts in the checkout with the prompt on the clipboard (connect
+it once by hand: `hub.mjs connect` prints the setting).
+
+`setup.sh` installs `agent-lead-hub` in `~/.claude/agent-runs/` and, when `~/.local/bin` is on the PATH, there too.
+
+How an agent gets its name: `hub_join` (the prompt calls it), else the checkout it runs in (a registered worker, or
+`lead` in the hub's checkout), else `--agent` / `$AGENT_LEAD_AGENT`. A CLI that starts its MCP servers outside the
+project still finds the hub: every running hub is listed in `~/.claude/agent-runs/agent-lead-hubs.json`.
+
+- **Claude Code** in the project also reads the committed `.mcp.json`:
   `{"mcpServers":{"agent-lead-hub":{"command":"sh","args":["-c","exec \"$HOME/.claude/agent-runs/agent-lead-hub\" stdio"]}}}`.
-  Each session asks once to allow the project server.
-- **Codex, Gemini CLI, Qwen Code, OpenCode, Cursor, Amp, others**: `hub.mjs connect` prints the line for each. Stdio
-  (`agent-lead-hub stdio`, run from the checkout) works in every CLI; HTTP is `http://127.0.0.1:<port>/mcp/<agent>`.
+- **HTTP only** clients: `http://127.0.0.1:<port>/mcp/<agent>` (the URL names the agent).
 - **Cloud agents** (for example a hosted Devin) cannot reach a hub on this Mac. Keep pasting prompts for them; the
   board still shows their tasks.
 

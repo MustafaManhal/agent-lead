@@ -10,6 +10,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { Hub, normPath, overlaps } from '../skills/agent-lead/tools/hub-core.mjs'
+import { agentName, ensureCli, joinPrompt } from '../skills/agent-lead/tools/hub.mjs'
 
 const exec = promisify(execFile)
 const repo = fileURLToPath(new URL('..', import.meta.url))
@@ -106,7 +107,11 @@ async function setup(t) {
   const wt = join(base, 'demo-worker-1')
   await git(dir, 'worktree', 'add', '-q', '-b', 'worker-1', wt)
   await writeFile(join(dir, '.git/agent-lead-workers.json'), JSON.stringify({ workers: [{ name: 'worker-1', path: wt, branch: 'worker-1', port: 4100 }] }))
-  const server = spawn(process.execPath, [HUB, 'start', '--port', '0'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] })
+  // A home of its own: the hub registers itself in ~/.claude/agent-runs, which must not be the real one.
+  const home = join(base, 'home')
+  await mkdir(join(home, '.claude/agent-runs'), { recursive: true })
+  const env = { ...process.env, HOME: home, AGENT_LEAD_AGENT: '' }
+  const server = spawn(process.execPath, [HUB, 'start', '--port', '0'], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let log = ''
   server.stdout.on('data', (d) => (log += d))
   server.stderr.on('data', (d) => (log += d))
@@ -142,7 +147,7 @@ async function setup(t) {
     const res = await fetch(`${url}${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json', origin: url }, body: JSON.stringify(body) } : undefined)
     return { status: res.status, json: await res.json() }
   }
-  return { dir, wt, url, port, mcp, call, api }
+  return { base, home, env, dir, wt, url, port, mcp, call, api }
 }
 
 test('hub server: MCP handshake, assignment sends the prompt, board moves the plan marker', async (t) => {
@@ -226,7 +231,7 @@ test('stdio bridge and the Claude Code guard hook', async (t) => {
     { jsonrpc: '2.0', method: 'notifications/initialized' },
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'hub_whoami', arguments: {} } },
   ]
-  const child = spawn(process.execPath, [HUB, 'stdio'], { cwd: h.wt, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(process.execPath, [HUB, 'stdio'], { cwd: h.wt, env: h.env, stdio: ['pipe', 'pipe', 'pipe'] })
   let out = ''
   child.stdout.on('data', (d) => (out += d))
   child.stdin.write(lines.map((l) => JSON.stringify(l)).join('\n') + '\n')
@@ -238,7 +243,7 @@ test('stdio bridge and the Claude Code guard hook', async (t) => {
 
   const hook = (mode, event) =>
     new Promise((resolve) => {
-      const p = spawn(process.execPath, [GUARD, mode], { cwd: h.wt })
+      const p = spawn(process.execPath, [GUARD, mode], { cwd: h.wt, env: h.env })
       let o = ''
       p.stdout.on('data', (d) => (o += d))
       p.on('close', (code) => resolve({ code, out: o }))
@@ -253,4 +258,86 @@ test('stdio bridge and the Claude Code guard hook', async (t) => {
   await h.call('lead', 'hub_send', { to: 'worker-1', text: 'ping' })
   const post = JSON.parse((await hook('post', { cwd: h.wt, tool_name: 'Bash' })).out)
   assert.match(post.hookSpecificOutput.additionalContext, /1 unread message/)
+})
+
+async function bridge(h, cwd, lines) {
+  const child = spawn(process.execPath, [HUB, 'stdio'], { cwd, env: h.env, stdio: ['pipe', 'pipe', 'pipe'] })
+  let out = ''
+  child.stdout.on('data', (d) => (out += d))
+  const replies = []
+  for (const l of lines) {
+    child.stdin.write(`${JSON.stringify(l)}\n`)
+    if (l.id == null) continue
+    for (let i = 0; i < 80 && !out.split('\n').some((x) => x && JSON.parse(x).id === l.id); i++) await sleep(50)
+  }
+  child.kill()
+  for (const x of out.trim().split('\n')) if (x) replies.push(JSON.parse(x))
+  return replies
+}
+
+test('names: numbers mean workers', () => {
+  assert.equal(agentName('1'), 'worker-1')
+  assert.equal(agentName('w2'), 'worker-2')
+  assert.equal(agentName('worker-3'), 'worker-3')
+  assert.equal(agentName('Worker3'), 'worker-3')
+  assert.equal(agentName('lead'), 'lead')
+  assert.match(joinPrompt('worker-1'), /hub_join tool with agent "worker-1"/)
+})
+
+test('one plain setting in every CLI: a bridge outside the project joins by name and gets "next"', async (t) => {
+  const h = await setup(t)
+  const outside = join(h.base, 'elsewhere')
+  await mkdir(outside)
+  const [init, before, joined, who] = await bridge(h, outside, [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'hub_status', arguments: { doing: 'x' } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'hub_join', arguments: { agent: '1' } } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'hub_whoami', arguments: {} } },
+  ])
+  assert.match(init.result.instructions, /no hub name yet/)
+  assert.equal(before.result.isError, true)
+  assert.match(before.result.content[0].text, /hub_join first/)
+  const me = JSON.parse(joined.result.content[0].text)
+  assert.equal(me.agent, 'worker-1')
+  assert.match(me.next, /No task for you yet/)
+  assert.equal(JSON.parse(who.result.content[0].text).agent, 'worker-1')
+
+  // With a task assigned, "next" says to do it and carries its prompt.
+  await h.call('lead', 'hub_assign', { task: 'M1-2', worker: 'worker-1' })
+  await h.call('worker-1', 'hub_inbox')
+  const again = (await h.call('worker-1', 'hub_join', { agent: 'worker-1' })).value
+  assert.match(again.next, /Do M1-2 now/)
+  assert.match(again.myTasks[0].prompt, /01-settings\.md/)
+  // An HTTP connection is named by its URL.
+  assert.equal((await h.call('worker-1', 'hub_join', { agent: 'worker-2' })).error, true)
+})
+
+test('agent-lead-hub <n> <cli>: finds the checkout from anywhere and builds the CLI command', async (t) => {
+  const h = await setup(t)
+  const run = (...a) => exec(process.execPath, [HUB, ...a], { cwd: h.base, env: h.env })
+  const codex = JSON.parse((await run('1', 'codex', '--print')).stdout.trim())
+  assert.equal(codex.dir, h.wt)
+  assert.equal(codex.argv[0], joinPrompt('worker-1'))
+  const devin = JSON.parse((await run('worker', 'w1', 'devin', '--print')).stdout.trim())
+  assert.deepEqual(devin.argv, ['--', joinPrompt('worker-1')])
+  await assert.rejects(run('9', 'codex', '--print'), /not a registered worker/)
+})
+
+test('ensureCli adds the hub once and replaces a setting pinned to one agent', () => {
+  const calls = []
+  const fake = (out) => (cmd, a) => {
+    calls.push([cmd, ...a].join(' '))
+    return { status: 0, stdout: a[1] === 'get' ? out : '' }
+  }
+  // ensureCli needs the shim; skip when this machine has none.
+  const first = ensureCli('codex', '.', fake('No MCP server named agent-lead-hub'))
+  if (first?.startsWith('note: run setup')) return
+  assert.match(first, /now connected/)
+  assert.ok(calls.some((c) => /^codex mcp add agent-lead-hub -- .+ stdio$/.test(c)))
+  calls.length = 0
+  assert.match(ensureCli('codex', '.', fake('agent-lead-hub\n transport: stdio\n args: stdio --agent worker-3')), /now connected/)
+  assert.ok(calls.includes('codex mcp remove agent-lead-hub'))
+  calls.length = 0
+  assert.equal(ensureCli('codex', '.', fake('agent-lead-hub\n transport: stdio\n args: stdio')), null)
+  assert.equal(calls.length, 1, 'only the check')
 })
