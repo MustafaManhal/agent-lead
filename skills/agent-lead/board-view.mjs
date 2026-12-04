@@ -163,17 +163,24 @@ export function boardView() {
   function panelHtml(view, o) {
     const open = view.briefs.filter((b) => b.state !== 'done' && b.state !== 'parked')
     const p = { ...o, at: 'panel', names: view.workerNames }
+    // One short row per worker: its task now, where that task stands, what follows, and Copy. The worker menu and the
+    // full prompt stay with the task in the plan list below, so the panel is a glance, not a form.
+    const SHORT = { ready: 'In progress', round: 'Fixing review notes', report: 'Reported, the lead reviews it', wait: 'Waits' }
+    const title = (b) => String(b.title || '').replace(/[\s:;,]+$/, '')
     const rows = view.workerNames.map((w) => {
       const mine = open.filter((b) => b.worker === w)
       const now = mine.find((b) => b.now) || mine[0]
       const rest = mine.filter((b) => b !== now)
       const isNew = (view.added || []).includes(w)
-      const state = isNew ? 'new · the lead sets up its checkout at the next sync' : now ? (now.now ? 'working' : 'waits') : 'free'
-      const body = now
-        ? `<p class="pitem">${keyChip(now.key)}${now.title}</p>${briefHtml(now, { ...p, key: false })}`
-        : `<p class="pitem muted">${open.length ? 'Free: give it a task with a task\'s worker menu, or the lead hands it the next one that can start.' : 'Nothing left.'}</p>`
-      const queued = rest.length ? `<details class="more" data-id="queue-${esc(w)}"><summary>Then ${rest.map((b) => esc(b.key || b.brief)).join(', ')}</summary>${rest.map((b) => `<p class="pitem">${keyChip(b.key)}${b.title}</p>${briefHtml(b, { ...p, key: false })}`).join('')}</details>` : ''
-      return `<div class="wrow${now && now.now ? ' busy' : ''}"><div class="wname"><span class="wk">${esc(w)}</span><span class="pst">${state}</span></div><div class="wbody">${body}${queued}</div></div>`
+      const state = isNew ? 'new' : now ? (now.now ? 'working' : 'waits') : 'free'
+      const meta = now
+        ? [`${SHORT[now.state] || STATE[now.state]}${now.state === 'wait' && now.waitFor ? ` · ${esc(now.waitFor)}` : ''}${now.workerPending ? ' · change waits for the lead' : ''}`]
+        : [isNew ? 'The lead sets up its checkout at the next sync.' : open.length ? 'Free: give it a task with a task\'s worker menu.' : 'Nothing left.']
+      if (now && isNew) meta.unshift('The lead sets up its checkout at the next sync.')
+      if (rest.length) meta.push(`then ${rest.map((b) => esc(b.key || b.brief)).join(', ')}`)
+      const body = now ? `<p class="wtask">${keyChip(now.key)}<span class="wt">${title(now)}</span></p>` : ''
+      const copy = now && now.prompt ? `<button type="button" class="copy" data-brief="${esc(now.brief)}">Copy prompt</button>` : ''
+      return `<div class="wrow${now && now.now ? ' busy' : ''}"><div class="wname"><span class="wk">${esc(w)}</span><span class="pst">${state}</span></div><div class="wbody">${body}<p class="wmeta">${meta.join(' · ')}</p></div>${copy}</div>`
     })
     const loose = open.filter((b) => !b.worker)
     const add = o.editable
