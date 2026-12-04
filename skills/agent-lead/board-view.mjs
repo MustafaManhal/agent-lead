@@ -18,7 +18,7 @@ export function boardView() {
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
   const ORDER = ['todo', 'partial', 'done']
   const LABEL = { todo: 'Not started', partial: 'In progress', done: 'Done' }
-  const STATE = { ready: 'Paste this prompt', round: 'Paste this review round', report: 'Reported · the lead reviews it', wait: 'Waits', done: 'Done' }
+  const STATE = { ready: 'Paste this prompt', round: 'Review round · with the worker', report: 'Reported · the lead reviews it', wait: 'Waits', parked: 'Parked', done: 'Done' }
   const keyChip = (k) => (k ? `<span class="key">${esc(k)}</span>` : '')
   const tagOf = (k) => k.replace(/-[^-]*$/, '')
   const NAME = /^[A-Za-z0-9_-]{1,40}$/
@@ -161,7 +161,7 @@ export function boardView() {
 
   /** The Workers panel: one row per worker (its task now, Copy, what follows), the add-worker form, then what waits. */
   function panelHtml(view, o) {
-    const open = view.briefs.filter((b) => b.state !== 'done')
+    const open = view.briefs.filter((b) => b.state !== 'done' && b.state !== 'parked')
     const p = { ...o, at: 'panel', names: view.workerNames }
     const rows = view.workerNames.map((w) => {
       const mine = open.filter((b) => b.worker === w)

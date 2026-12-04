@@ -214,6 +214,15 @@ test('prompts follow each brief from ready to reported to round to done, and sho
   const round = await p.node('prompts', '--worker', 'worker-1')
   assert.match(round.out, /now: M1-2 01-settings\.md \(round 2\) — paste this review round/)
   assert.match(round.out, /Read .*01-settings-2\.md \(review notes\)/)
+  // A review round written into the brief itself counts as a round; a Parked section takes the brief off the board.
+  const exportBrief = '# Task 02: export\nItem: Export to CSV\nWorker: worker-2\n'
+  await writeFile(join(briefs, '02-export.md'), exportBrief + '\n## Review round 1 (lead)\nfix x\n')
+  assert.match((await p.node('prompts', '--worker', 'worker-2')).out, /M1-3 02-export\.md \(round 2\)/)
+  await writeFile(join(briefs, '02-export.md'), exportBrief + '\n## Parked\nlater\n')
+  const parked = await p.node('prompts', '--worker', 'worker-2')
+  assert.match(parked.out, /worker-2: 0 open/)
+  assert.doesNotMatch(parked.out, /reported/)
+  await writeFile(join(briefs, '02-export.md'), exportBrief)
   const done = await p.node('done', 'Settings screen')
   assert.match(done.out, /2 worker prompt\(s\) open/)
   const page = await readFile(join(p.dir, '.agent-lead/checklist.html'), 'utf8')

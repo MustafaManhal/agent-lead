@@ -65,6 +65,10 @@ code, concurrency. Look for:
 - **Review round** when anything material is wrong or missing. Write `<brief>-2.md` from `templates/review-round.md`:
   numbered points, each with what is wrong (file, line, screenshot), what it must be, and how you will check it.
   Point out what was good in one line, then the problems. No vague notes ("polish the UI").
+  A `## Review round N` section appended to the brief itself counts the same way; the worker answers it with a
+  `## Round N` section in the report.
+- **Park** a brief that must wait (quota, a blocker): add a `## Parked` section saying why and how to resume. A parked
+  brief leaves the worker panel and the "Needs attention" box until the section is removed.
 - **Move it on** when the leftover belongs to the next item: put it in the next brief's "First" section and in the
   checklist note.
 - Do not fix the worker's code yourself, not even small things, unless LEAD.md says this project allows it or the

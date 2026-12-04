@@ -31,21 +31,22 @@ export function teamView() {
 
   function card(a, o) {
     const st = a.online ? a.state || 'idle' : 'offline'
-    const meta = []
-    meta.push(`<span>Last hub call ${esc(ago(a.lastCall, o.now))}</span>`)
-    if (a.locks && a.locks.length) meta.push(`<span class="t-lock">Editing ${esc(a.locks.slice(0, 3).join(', '))}${a.locks.length > 3 ? ` +${a.locks.length - 3}` : ''}</span>`)
-    if (a.changedCount) meta.push(`<span>${esc(plural(a.changedCount, 'file', 'files'))} changed, not landed</span>`)
-    if (a.unread) meta.push(`<span class="t-unread">${esc(plural(a.unread, 'unread message', 'unread messages'))}</span>`)
+    // One short meta line: when it last spoke to the hub, then only what needs a look (locks, changes, unread).
+    const meta = [`<span>${esc(ago(a.lastCall, o.now))}</span>`]
+    const locks = a.locks || []
+    if (locks.length) meta.push(`<span class="t-lock" title="${esc(locks.join('\n'))}">editing ${esc(plural(locks.length, 'file', 'files'))}</span>`)
+    if (a.changedCount) meta.push(`<span title="changed in its checkout, not landed yet">${esc(plural(a.changedCount, 'file', 'files'))} changed</span>`)
+    if (a.unread) meta.push(`<span class="t-unread">${esc(a.unread)} unread</span>`)
     const task = a.task
-      ? `<p class="t-task"><span class="key">${esc(a.task)}</span>${a.taskTitle ? `<span>${esc(a.taskTitle)}</span>` : ''}</p>`
-      : `<p class="t-task t-none">${a.role === 'lead' ? 'Leading: reviews, briefs, merges' : 'No task right now'}</p>`
-    const doing = a.doing ? `<p class="t-doing">${esc(a.doing)}</p>` : ''
+      ? `<p class="t-task"><span class="key">${esc(a.task)}</span>${a.taskTitle ? `<span class="t-title" title="${esc(a.taskTitle)}">${esc(a.taskTitle)}</span>` : ''}</p>`
+      : a.doing ? '' : `<p class="t-task t-none">${a.role === 'lead' ? 'Reviews, briefs, merges' : 'No task right now'}</p>`
+    const doing = a.doing ? `<p class="t-doing" title="${esc(a.doing)}">${esc(a.doing)}</p>` : ''
     const msg = o.live
-      ? `<details class="t-msg" data-id="msg-${esc(a.name)}"><summary>Message ${esc(a.name)}</summary><form class="t-send" data-to="${esc(a.name)}"><label class="sr" for="m-${esc(a.name)}">Message to ${esc(a.name)}</label><textarea id="m-${esc(a.name)}" rows="3" required placeholder="${a.role === 'lead' ? 'Ask the lead…' : 'An instruction for ' + esc(a.name) + '…'}"></textarea><button type="submit">Send</button></form></details>`
+      ? `<details class="t-msg" data-id="msg-${esc(a.name)}"><summary>Message</summary><form class="t-send" data-to="${esc(a.name)}"><label class="sr" for="m-${esc(a.name)}">Message to ${esc(a.name)}</label><textarea id="m-${esc(a.name)}" rows="3" required placeholder="${a.role === 'lead' ? 'Ask the lead…' : 'An instruction for ' + esc(a.name) + '…'}"></textarea><button type="submit">Send</button></form></details>`
       : ''
     return `<article class="t-card ${esc(st)}${a.role === 'lead' ? ' t-lead' : ''}">
 <header class="t-head"><span class="t-dot" aria-hidden="true"></span><h3 class="t-name">${esc(a.name)}</h3>${a.cli ? `<span class="t-cli">${esc(a.cli)}</span>` : ''}<span class="t-state">${esc(STATE[st] || st)}</span></header>
-${task}${doing}<p class="t-meta">${meta.join('')}</p>${msg}</article>`
+${task}${doing}<div class="t-foot"><p class="t-meta">${meta.join('<span aria-hidden="true">·</span>')}</p>${msg}</div></article>`
   }
 
   /** The strip: a heading that says live or "as of", then one card per agent. */

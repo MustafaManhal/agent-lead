@@ -472,11 +472,12 @@ details.pdet > summary:focus-visible { outline: 2px solid var(--accent); outline
 .t-live i { width: 8px; height: 8px; border-radius: 50%; background: var(--done); animation: t-pulse 2s ease-in-out infinite; }
 @keyframes t-pulse { 50% { opacity: .35; } }
 .t-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 10px; }
-.t-card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; gap: 6px; align-content: start; border-top: 3px solid var(--todo); }
+.t-card { min-width: 0; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; gap: 6px; align-content: start; border-top: 3px solid var(--todo); }
+.t-card > * { min-width: 0; }
 .t-card.working { border-top-color: var(--accent); } .t-card.waiting, .t-card.idle { border-top-color: var(--done); }
 .t-card.blocked, .t-card.reported { border-top-color: var(--partial); } .t-card.offline { opacity: .72; }
 .t-card.t-lead { background: linear-gradient(var(--accent-soft), var(--surface) 70%); }
-.t-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.t-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
 .t-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--todo); flex: none; }
 .working .t-dot { background: var(--accent); } .waiting .t-dot, .idle .t-dot { background: var(--done); } .blocked .t-dot, .reported .t-dot { background: var(--partial); }
 .t-name { margin: 0; font: 600 15px/1.2 var(--font-body); letter-spacing: 0; text-transform: none; color: var(--ink); }
@@ -484,13 +485,18 @@ details.pdet > summary:focus-visible { outline: 2px solid var(--accent); outline
 .t-state { margin-inline-start: auto; font: 600 11.5px/1.2 var(--font-body); color: var(--muted); background: var(--todo-soft); padding: 4px 8px; border-radius: 99px; }
 .working .t-state { color: var(--accent); background: var(--accent-soft); } .waiting .t-state, .idle .t-state { color: var(--done); background: var(--done-soft); }
 .blocked .t-state, .reported .t-state { color: var(--partial); background: var(--partial-soft); }
-.t-task { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 0; align-items: baseline; font-weight: 500; overflow-wrap: anywhere; }
+.t-task { margin: 0; display: flex; gap: 6px; align-items: baseline; font-weight: 500; font-size: 14px; min-width: 0; }
+.t-task .key { flex: none; }
+.t-title { min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .t-none { color: var(--muted); font-weight: 400; font-size: 13.5px; }
-.t-doing { margin: 0; font-size: 13.5px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.t-meta { margin: 0; display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 12px; color: var(--muted); }
+.t-doing { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.t-foot { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; margin-top: 2px; }
+.t-meta { margin: 0; display: flex; flex-wrap: wrap; gap: 2px 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+.t-meta > span { min-width: 0; overflow-wrap: anywhere; }
 .t-lock { color: var(--partial); } .t-unread { color: var(--accent); font-weight: 500; }
 .t-msg > summary { cursor: pointer; font: 500 12.5px/1.4 var(--font-body); color: var(--accent); width: max-content; }
 .t-msg > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.t-msg[open] { flex-basis: 100%; }
 .t-send { display: grid; gap: 6px; margin-top: 6px; }
 .t-send textarea { font: 15px/1.4 var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; resize: vertical; min-height: 64px; }
 .t-send textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

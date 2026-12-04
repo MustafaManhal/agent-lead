@@ -105,12 +105,18 @@ const entries = [...groups.values()].map((g) => {
   const size = /^Size:\s*(easy|hard)\b/m.exec(head)?.[1] ?? null
   const reportFile = path.join(dir, g.base + '.report.md')
   const report = existsSync(reportFile) ? readFileSync(reportFile, 'utf8') : null
-  const reported = report == null ? 0 : Math.max(1, ...[...report.matchAll(/^##+ Round (\d+)/gm)].map((m) => Number(m[1])))
+  // Review rounds come as new files (<brief>-2.md) or as "## Review round N" sections appended to the brief; the
+  // worker answers each with a "## Round N" section in the report. A "## Parked" section takes the brief off the board.
+  const inBrief = [...text.matchAll(/^##+ Review round (\d+)/gim)].map((m) => Number(m[1]))
+  const answered = report == null ? [] : [...report.matchAll(/^##+ Round (\d+)/gm)].map((m) => Number(m[1]))
+  const round = inBrief.length ? g.round + Math.max(...inBrief) : g.round
+  const reported = report == null ? 0 : inBrief.length ? g.round + Math.max(0, ...answered) : Math.max(1, ...answered)
+  const parked = /^##+ Parked\b/im.test(text)
   const done = new RegExp(`\\[x\\]( \\*\\*In order:\\*\\*)? ?${esc(item)}`).test(plan) || (key != null && keyDone(KEYS, key))
   // openState is what the brief is when its item is not ticked: the page needs it when the owner reopens a task.
-  const openState = reported >= g.round ? 'report' : g.round > 1 ? 'round' : 'ready'
+  const openState = parked ? 'parked' : reported >= round ? 'report' : round > 1 ? 'round' : 'ready'
   const state = done ? 'done' : openState
-  return { brief: g.base + '.md', base: g.base, key, item, pin: pin === 'any' ? null : pin, needs, files: filesOf(text), size, round: g.round, state, openState, started: reported > 0 || g.round > 1 }
+  return { brief: g.base + '.md', base: g.base, key, item, pin: pin === 'any' ? null : pin, needs, files: filesOf(text), size, round, state, openState, started: reported > 0 || round > 1 }
 })
 
 // ---- Who does what --------------------------------------------------------------------------------------------
@@ -132,7 +138,7 @@ if (releaseArg) {
 // Finished tasks stay in the file as a record of who did them; briefs that no longer exist leave it.
 for (const b of Object.keys(saved)) if (!entries.some((e) => e.brief === b)) delete saved[b]
 
-const open = entries.filter((e) => e.state !== 'done')
+const open = entries.filter((e) => e.state !== 'done' && e.state !== 'parked')
 const firstOpen = KEYS.find((k) => k.depth === 0 && !k.done)
 const phase = firstOpen ? tagOf(firstOpen.key) : null
 const unmet = (e) => e.needs.filter((k) => !keyDone(KEYS, k))
@@ -174,7 +180,7 @@ const suggestFor = (e) => e.overlap?.worker ?? [...workerNames].sort((a, b) => l
 if (JSON.stringify(saved) !== before && existsSync(dir)) writeFileSync(assignFile, JSON.stringify(saved, null, 1) + '\n')
 
 for (const e of entries) {
-  if (e.state === 'done') { e.worker = e.worker ?? saved[e.brief] ?? e.pin ?? null; continue }
+  if (e.state === 'done' || e.state === 'parked') { e.worker = e.worker ?? saved[e.brief] ?? e.pin ?? null; continue }
   const mine = e.worker ? open.filter((x) => x.worker === e.worker) : []
   const u = unmet(e)
   e.now = e.worker != null && mine[0] === e && (u.length === 0 || e.started)
@@ -215,10 +221,10 @@ if (jsonOut) {
   const workers = workerNames.map((n) => ({ name: n, where: whereOf(n) }))
   if (prompts.length) writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), workers, entries: prompts, applied, issues: issues() }, null, 1) + '\n')
   else rmSync(file, { force: true })
-  console.log(`${prompts.length} brief(s): ${prompts.filter((e) => e.state !== 'done').length} open`)
+  console.log(`${prompts.length} brief(s): ${prompts.filter((e) => e.state !== 'done' && e.state !== 'parked').length} open`)
   process.exit(0)
 }
-const LABEL = { ready: 'paste this prompt', round: 'paste this review round', report: 'reported: the lead reviews it', wait: 'waits', done: 'done' }
+const LABEL = { ready: 'paste this prompt', round: 'paste this review round', report: 'reported: the lead reviews it', wait: 'waits', parked: 'parked', done: 'done' }
 /** Why work waits, in words the owner can act on. */
 function issues() {
   const out = []
@@ -265,7 +271,7 @@ const name = (e) => `${e.key ? e.key + ' ' : ''}${e.brief}${e.round > 1 ? ` (rou
 if (!prompts.length) console.log('no briefs yet in .agent-lead/briefs/ (write them for the whole phase: SKILL.md section 2b)')
 else {
   for (const w of workerNames.filter((x) => !only || x === only)) {
-    const mine = prompts.filter((e) => e.worker === w && e.state !== 'done')
+    const mine = prompts.filter((e) => e.worker === w && e.state !== 'done' && e.state !== 'parked')
     const now = mine.find((e) => e.now) ?? mine[0]
     console.log(`${w}: ${mine.length} open, ${prompts.filter((e) => e.worker === w && e.state === 'done').length} done`)
     if (!now) console.log('  now: nothing free for this worker (see "waiting" below)')
