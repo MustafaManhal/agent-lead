@@ -177,7 +177,7 @@ export function boardView() {
     })
     const loose = open.filter((b) => !b.worker)
     const add = o.editable
-      ? `<form class="addw" data-ctl="add-worker"><label for="addw-name">Add a worker</label><input id="addw-name" name="name" autocomplete="off" spellcheck="false" pattern="[A-Za-z0-9_-]{1,40}" placeholder="worker-${view.workerNames.length + 1}" aria-describedby="addw-help"><button type="submit">Add</button><span id="addw-help" class="muted">Letters, digits, - and _. The lead makes its checkout and port at the next sync.</span></form>`
+      ? `<form class="addw" data-ctl="add-worker"><label for="addw-name">Add a worker</label><input id="addw-name" name="name" autocomplete="off" spellcheck="false" pattern="[A-Za-z0-9_-]{1,40}" placeholder="worker-${view.workerNames.length + 1}" aria-describedby="addw-help"><button type="submit">Add</button><span id="addw-help" class="muted">Letters, digits, - and _. ${o.instant ? 'The hub makes its checkout and port now.' : 'The lead makes its checkout and port at the next sync.'}</span></form>`
       : ''
     const waiting = loose.length
       ? `<details class="more" data-id="loose"><summary>${loose.length} task${loose.length > 1 ? 's' : ''} not assigned yet</summary>${loose.map((b) => `<div class="loose"><p class="pitem">${keyChip(b.key)}${b.title}</p>${briefHtml(b, { ...p, key: false })}</div>`).join('')}</details>`
@@ -208,7 +208,9 @@ export function boardView() {
     const head = n
       ? `<p><b>${n} change${n > 1 ? 's' : ''} for the lead.</b> The lead applies ${n > 1 ? 'them' : 'it'} at the next sync (or tell the lead "board changed"). Progress numbers update then.</p><ul>${view.pending.map(row).join('')}</ul>`
       : o.editable
-        ? `<p class="muted">Set a task's status or its worker with the menus, or add a worker. The lead applies your changes at the next sync.</p>`
+        ? o.instant
+          ? `<p class="muted">Set a task's status or its worker with the menus, or add a worker. Changes apply at once: a worker picked for a task with a brief gets its prompt now.</p>`
+          : `<p class="muted">Set a task's status or its worker with the menus, or add a worker. The lead applies your changes at the next sync.</p>`
         : ''
     return head + (o.note ? `<p class="note">${esc(o.note)}</p>` : '')
   }
@@ -233,7 +235,7 @@ export function boardClient(V) {
     const active = document.activeElement
     const ctl = active && active.getAttribute ? active.getAttribute('data-ctl') : null
     const opened = new Set([...document.querySelectorAll('details[data-id]')].filter((d) => d.open).map((d) => d.getAttribute('data-id')))
-    const o = { editable, names: view.workerNames }
+    const o = { editable, names: view.workerNames, instant: Boolean(window.__agentLeadDb) }
     for (const slot of document.querySelectorAll('[data-status-of]')) {
       const k = slot.getAttribute('data-status-of')
       const st = view.status.get(k)
@@ -257,7 +259,7 @@ export function boardClient(V) {
     }
     const bar = document.getElementById('pending')
     if (bar) {
-      bar.innerHTML = V.pendingHtml(view, { editable, note: [note, loadNote].filter(Boolean).join(' ') })
+      bar.innerHTML = V.pendingHtml(view, { editable, instant: o.instant, note: [note, loadNote].filter(Boolean).join(' ') })
       bar.hidden = bar.innerHTML === ''
       bar.classList.toggle('has', view.pending.length > 0)
     }
