@@ -256,7 +256,7 @@ test('prompts hand "Worker: any" tasks to free workers by needs, milestone and f
   assert.match(first.out, /Task M1-2\. You are the worker \(w1\)\. .*Work only in .*\/w1 \(dev server port 4100\)\./)
   assert.match(first.out, /w2: 1 open, 0 done\n  now: M1-4 03-components\.md — paste this prompt/)
   assert.match(first.out, /M1-3 02-apply\.md — needs M1-2/)
-  assert.match(first.out, /M1-5 04-layout\.md — files overlap M1-4 \(w2\)/)
+  assert.match(first.out, /M1-5 04-layout\.md — files overlap M1-4 \(w2\): src\/ui\/layout\//)
   assert.match(first.out, /M2-1 05-home\.md — after M1; needs M1/)
   assert.deepEqual(JSON.parse(await readFile(join(briefs, '.assign.json'), 'utf8')), { '01-brand.md': 'w1', '03-components.md': 'w2' })
   // The page shows one card per worker and one for what waits.
@@ -272,17 +272,18 @@ test('prompts hand "Worker: any" tasks to free workers by needs, milestone and f
   assert.match(apply.prompt, /^Task M1-3\. You are the worker \(w1\)\. .*02-apply\.md\. Work only in .*\/w1 \(dev server port 4100\)\./)
   // A task that shares files with a task in progress goes to that task's worker, and the issues say so.
   const layout = data.entries.find((e) => e.key === 'M1-5')
-  assert.deepEqual(layout.overlap, { key: 'M1-4', brief: '03-components.md', worker: 'w2' })
+  // Only the real clash is named: the shared message catalog (config "sharedFiles") never counts.
+  assert.deepEqual(layout.overlap, { key: 'M1-4', brief: '03-components.md', worker: 'w2', files: ['src/ui/layout/'] })
   assert.equal(layout.forWorker, 'w2')
-  assert.match(data.issues.find((i) => i.kind === 'overlap').text, /^M1-5 shares files with M1-4 \(w2\): they cannot run side by side, so w2 takes it after M1-4/)
-  assert.match((await p.node('prompts')).out, /issues:\n  - M1-5 shares files with M1-4 \(w2\)/)
-  assert.match((await p.node('prompts', '--task', 'M1-5')).out, /^M1-5 · waits \(files overlap M1-4 \(w2\)\) · prompt for w2 \(suggested\)\n\nTask M1-5\. You are the worker \(w2\)/)
+  assert.match(data.issues.find((i) => i.kind === 'overlap').text, /^M1-5 changes the same files as M1-4 \(w2\): src\/ui\/layout\/\. They cannot run side by side, so w2 takes it after M1-4, one at a time\.$/)
+  assert.match((await p.node('prompts')).out, /issues:\n  - M1-5 changes the same files as M1-4 \(w2\): src\/ui\/layout\//)
+  assert.match((await p.node('prompts', '--task', 'M1-5')).out, /^M1-5 · waits \(files overlap M1-4 \(w2\): src\/ui\/layout\/\) · prompt for w2 \(suggested\)\n\nTask M1-5\. You are the worker \(w2\)/)
   assert.match((await p.node('prompts', '--task', 'M1-5', '--worker', 'w1')).out, /You are the worker \(w1\)/)
   const page = await run('node', [join(skill, 'plan-page.mjs'), join(p.dir, 'docs/06-implementation-plan.md'), join(p.dir, 'page.html'), '--prompts', json])
   assert.equal(page.code, 0, page.out)
   const html = await readFile(join(p.dir, 'page.html'), 'utf8')
   assert.match(html, /<summary>3 tasks not assigned yet<\/summary>/)
-  assert.match(html, /<section class="attention" id="attention" aria-label="Needs attention"><span class="eyebrow">Needs attention<\/span><ul><li class="overlap">M1-5 shares files with M1-4/)
+  assert.match(html, /<section class="attention" id="attention" aria-label="Needs attention"><span class="eyebrow">Needs attention<\/span><ul><li class="overlap">M1-5 changes the same files as M1-4/)
   assert.equal(visible(html).match(/class="copy"/g).length, 2 + 5 + 3) // the two workers' tasks, every open task, and the three waiting ones in the panel list
   assert.match(html, /Waits · needs M1-2/)
   // Brand directions is ticked: w1 is free and takes the task that needed it; w2 keeps its task.

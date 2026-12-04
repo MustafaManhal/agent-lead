@@ -83,11 +83,14 @@ function filesOf(text) {
   const paths = [...sec.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim().replace(/^\.\//, '').replace(/[*{].*$/, ''))
   return paths.filter((f) => f && !shared.some((s) => f === s || f.startsWith(s.endsWith('/') ? s : s + '/')))
 }
-const clash = (a, b) => {
-  if (a == null || b == null) return true
+/** The paths two tasks both touch (the narrower of each pair); ['(no ## Files)'] when a brief lists none. */
+const common = (a, b) => {
+  if (a == null || b == null) return ['(no ## Files)']
   const under = (x, y) => x === y || (y.endsWith('/') ? x.startsWith(y) : x.startsWith(y + '/'))
-  return a.some((x) => b.some((y) => under(x, y) || under(y, x)))
+  return [...new Set(a.flatMap((x) => b.filter((y) => under(x, y) || under(y, x)).map((y) => (under(x, y) ? x : y))))]
 }
+const clash = (a, b) => common(a, b).length > 0
+const short = (fs) => (fs.length > 2 ? `${fs.slice(0, 2).join(', ')} +${fs.length - 2}` : fs.join(', '))
 
 const entries = [...groups.values()].map((g) => {
   const text = readFileSync(path.join(dir, g.base + '.md'), 'utf8')
@@ -148,7 +151,7 @@ function reasonsFor(e, busy) {
   const u = unmet(e)
   if (u.length) reasons.push(`needs ${u.join(', ')}`)
   const c = busy.find((b) => b !== e && clash(e.files, b.files))
-  if (c) reasons.push(`files overlap ${c.key ?? c.brief} (${c.worker})`)
+  if (c) reasons.push(`files overlap ${c.key ?? c.brief} (${c.worker}): ${short(common(e.files, c.files))}`)
   return reasons
 }
 for (const w of workerNames) {
@@ -163,7 +166,7 @@ for (const e of open) {
   if (e.key && phase && tagOf(e.key) !== phase) continue
   const busy = active()
   const c = busy.find((b) => b !== e && b.worker !== e.worker && clash(e.files, b.files))
-  if (c) e.overlap = { key: c.key, brief: c.brief, worker: c.worker }
+  if (c) e.overlap = { key: c.key, brief: c.brief, worker: c.worker, files: common(e.files, c.files) }
 }
 const load = (w) => open.filter((e) => e.worker === w).length
 /** Who a prompt names when the task has no worker: the worker it overlaps with, else the least busy one. */
@@ -229,7 +232,9 @@ function issues() {
   for (const [t, list] of byTarget) {
     const w = list[0].overlap.worker
     const names = list.map((e) => e.key ?? e.brief)
-    out.push({ kind: 'overlap', key: t, worker: w, keys: names, text: `${names.join(', ')} ${names.length > 1 ? 'share' : 'shares'} files with ${t} (${w}): they cannot run side by side, so ${w} takes ${names.length > 1 ? 'them' : 'it'} after ${t}, one at a time.` })
+    const paths = [...new Set(list.flatMap((e) => e.overlap.files ?? []))]
+    const shareable = shared.length ? '' : ' If those are files every task only adds to (message catalogs, an index), list them in the config\'s "sharedFiles" and they stop blocking.'
+    out.push({ kind: 'overlap', key: t, worker: w, keys: names, files: paths, text: `${names.join(', ')} ${names.length > 1 ? 'change' : 'changes'} the same files as ${t} (${w}): ${short(paths)}. They cannot run side by side, so ${w} takes ${names.length > 1 ? 'them' : 'it'} after ${t}, one at a time.${shareable}` })
   }
   const free = workerNames.filter((w) => !prompts.some((e) => e.worker === w && e.state !== 'done'))
   if (free.length && waits.length) {

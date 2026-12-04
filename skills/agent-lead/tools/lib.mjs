@@ -98,6 +98,8 @@ export const config = {
   map: raw.map ?? null,
   maxWorkers: raw.maxWorkers ?? null,
   portBase: raw.portBase ?? null,
+  // Paths every task may add to (message catalogs, an index of exports): they never make two tasks clash.
+  sharedFiles: raw.sharedFiles ?? [],
   workerSetup: raw.workerSetup ?? null,
 }
 
