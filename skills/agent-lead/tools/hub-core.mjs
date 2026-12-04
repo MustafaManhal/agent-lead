@@ -13,14 +13,18 @@ const ALIVE_MS = 90 * 1000
 /** The text every agent gets when it connects (MCP `instructions`), and the rules WORKER.md repeats. */
 export const RULES = `You are connected to the agent-lead hub: the lead (boss), the owner and every worker share it.
 - Your name is fixed by your checkout; hub_whoami shows it.
-- Starting a task or a new step: hub_status with what you are doing (and the task key).
+- Keep your status true: hub_status every time what you do changes (starting the task, each step such as reading,
+  building, testing, screenshots, the report; waiting for a lock; blocked), one line with the task key. The owner
+  watches it live.
 - Before you edit a file: hub_lock with its repo-relative path(s). If another agent holds it, hub_lock waits for the
   release (up to wait_seconds) and then gives it to you. Edit, then hub_unlock right away; a lock is for the seconds
   you are editing, not for the whole task.
-- Between steps: hub_inbox. A message from the lead or the owner comes before your own plan once the current step is
-  done; "stop" means stop now.
+- Between steps: hub_inbox (wait_seconds 0). A message from the lead or the owner comes before your own plan once the
+  current step is done; "stop" means stop now.
 - Done with a task: write the report the brief asks for, hub_report with a short summary, hub_unlock, then wait for
   the next instruction: hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, again and again, until one arrives. Then do it.
+- Never end your turn while you wait for the lead: keep calling hub_inbox. A worker that ends its turn cannot be
+  reached, and the owner has to restart it.
 - Ask the lead with hub_send (to "lead") instead of guessing. Never put secrets, keys or passwords in a message.`
 
 const now = () => Date.now()

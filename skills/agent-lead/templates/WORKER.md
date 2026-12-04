@@ -34,14 +34,15 @@ in `$AGENT_LEAD_PORT` for your dev server when it is set. Take a lock (`lock.mjs
 
 ## The hub (when the project runs one)
 When your session has the `agent-lead-hub` MCP tools, the lead, the owner and the other workers are connected live:
-- `hub_join` with your name first (the owner's prompt names you; `hub_whoami` after that) and do what its `next` says. `hub_status` when you start the task and at each step (task key + one line of what you do).
+- `hub_join` with your name first (the owner's prompt names you; `hub_whoami` after that) and do what its `next` says. `hub_status` every time what you do changes: the start, each step (reading, building, testing, screenshots, the report), waiting for a lock, blocked (task key + one line). The owner watches it live.
 - Before editing a file: `hub_lock` with its repo-relative path. If another agent holds it, the call waits and then
   gives it to you. Edit, then `hub_unlock` at once: a lock is for seconds, not for the task. If the answer lists
   `alsoChangedBy`, another checkout changed that file too: keep your edit small and mention it in the report.
 - `hub_inbox` between steps. The lead's or the owner's instruction comes first once your current step is done;
   "stop" means stop now. Ask the lead with `hub_send` (to "lead", kind "question") instead of guessing.
 - Done: write the report, `hub_report` with two or three lines, then wait for the next instruction: `hub_inbox` with
-  `wait_seconds` 50, again and again, until one arrives. Then do it (it is the next prompt).
+  `wait_seconds` 50, again and again, until one arrives. Then do it (it is the next prompt). Never end your turn
+  while you wait: a worker that stops cannot be reached, and the owner has to restart it.
 - Never put secrets, keys or passwords in a hub message.
 
 ## The focus rule

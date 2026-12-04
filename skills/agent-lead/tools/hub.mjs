@@ -470,7 +470,7 @@ async function startServer(args) {
           const t = findTask(a.task)
           if (t && t.status === 'todo') moveTask('lead', t.key, 'partial')
         }
-        return ok({ saved: true, state: a2.state, task: a2.task })
+        return ok({ saved: true, state: a2.state, task: a2.task, next: 'Call hub_status again whenever what you do changes; hub_inbox (wait_seconds 0) between steps.' })
       }
       case 'hub_agents':
         return ok(agentView().map(({ name, role, online, state, task, doing, locks, changed, unread, port }) => ({ name, role, online, state, task, doing, locks, changedNotLanded: changed.slice(0, 40), changedCount: changed.length, unread, port })))
@@ -481,7 +481,7 @@ async function startServer(args) {
       }
       case 'hub_inbox': {
         const list = await hub.inbox(agent, Number(a.wait_seconds) || 0, signal)
-        if (!list.length) return ok(`No messages${a.wait_seconds ? ` (waited ${Math.min(Number(a.wait_seconds), MAX_WAIT_S)} s)` : ''}. ${me.role === 'worker' && me.state !== 'working' ? `Waiting for an instruction: call hub_inbox with wait_seconds ${MAX_WAIT_S - 5} again.` : ''}`.trim())
+        if (!list.length) return ok(`No messages${a.wait_seconds ? ` (waited ${Math.min(Number(a.wait_seconds), MAX_WAIT_S)} s)` : ''}. ${me.role === 'worker' && me.state !== 'working' ? `Waiting for an instruction: call hub_inbox with wait_seconds ${MAX_WAIT_S - 5} again now. Do not end your turn: a worker that stops cannot be reached.` : ''}`.trim())
         return ok(list.map((m) => ({ from: m.from, kind: m.kind, task: m.task, at: new Date(m.at).toISOString(), text: m.text })))
       }
       case 'hub_lock': {
@@ -508,7 +508,7 @@ async function startServer(args) {
         hub.setStatus(agent, { state: 'reported', doing: `reported${a.task ? ` ${a.task}` : ''}`, task: a.task ?? me.task })
         hub.send(agent, { to: 'lead', kind: 'report', task: a.task ?? me.task, text: a.summary })
         hub.unlock(agent)
-        return ok({ told: 'lead', next: `Wait for the next instruction: hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, repeated until one arrives.` })
+        return ok({ told: 'lead', next: `Wait for the lead's answer now: call hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, and again each time it returns empty, until a message arrives; then do it. Do not end your turn: a worker that stops cannot be reached.` })
       }
       case 'hub_assign':
         if (!lead) return fail('only the lead assigns tasks; ask with hub_send to "lead"')
