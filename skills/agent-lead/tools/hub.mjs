@@ -703,9 +703,18 @@ async function startServer(args) {
         const agent = named(url.searchParams.get('agent'))
         if (!agent) return send(res, 400, { error: 'agent?' })
         touch(agent)
+        // "hub.mjs wait" polls with waiter=1: the lead's Stop hook then knows a report will wake the session.
+        hub.waiters ??= {}
+        if (url.searchParams.get('waiter')) hub.waiters[agent] = Date.now() + WAITER_MS
         const list = hub.unread(agent)
         const last = list[list.length - 1]
-        return send(res, 200, { count: list.length, last: last ? { from: last.from, kind: last.kind, text: last.text.slice(0, 160) } : null })
+        const brief = (m, n) => ({ from: m.from, kind: m.kind, task: m.task ?? null, text: m.text.slice(0, n) })
+        return send(res, 200, {
+          count: list.length,
+          last: last ? brief(last, 160) : null,
+          messages: list.slice(-20).map((m) => brief(m, 600)),
+          waiting: (hub.waiters[agent] ?? 0) > Date.now(),
+        })
       }
       if (req.method !== 'POST') return send(res, 404, { error: 'not found' })
       const input = JSON.parse((await body(req)) || '{}')
@@ -993,6 +1002,37 @@ async function startWorker(args) {
 
 // ---- Commands --------------------------------------------------------------------------------------------------
 
+const WAITER_MS = 20 * 1000
+
+/**
+ * hub.mjs wait [agent] [--timeout s]: blocks until the agent (default the lead) has unread hub messages, prints them
+ * (without marking them read) and exits. The lead runs it in the background (Claude Code: Bash run_in_background), so
+ * a worker's report or question wakes the lead session. It survives hub restarts; --timeout 0 (default) waits forever.
+ */
+async function waitForMessages(repo, args) {
+  const agent = args[0] && !args[0].startsWith('--') ? agentName(args[0]) : 'lead'
+  const timeoutS = Number(opt(args, '--timeout', '0')) || 0
+  const pollMs = Math.max(200, Number(opt(args, '--poll-ms', '3000')) || 3000)
+  const until = timeoutS ? Date.now() + timeoutS * 1000 : Infinity
+  for (;;) {
+    const r = runningHub(repo.common)
+    if (r) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${r.port}/api/unread?agent=${encodeURIComponent(agent)}&waiter=1`, { signal: AbortSignal.timeout(5000) })
+        const j = await res.json()
+        if (j.count) {
+          console.log(`agent-lead hub: ${j.count} unread message(s) for ${agent}:`)
+          for (const m of j.messages) console.log(`- ${m.from} (${m.kind}${m.task ? `, ${m.task}` : ''}): ${m.text.replace(/\s+/g, ' ')}`)
+          console.log('Read them with hub_inbox (that marks them read) and handle them; then start this wait again in the background.')
+          return
+        }
+      } catch {}
+    }
+    if (Date.now() >= until) return console.log(`agent-lead hub: no messages for ${agent} in ${timeoutS} s. Start the wait again.`)
+    await new Promise((res) => setTimeout(res, Math.min(pollMs, Math.max(0, until - Date.now()))))
+  }
+}
+
 function commandLine() {
   return existsSync(SHIM) ? `"${SHIM}"` : `node "${fileURLToPath(import.meta.url)}"`
 }
@@ -1066,6 +1106,7 @@ async function main() {
     for (const a of s.agents) console.log(`  ${a.name.padEnd(12)} ${a.role.padEnd(6)} ${(a.online ? a.state : 'offline').padEnd(9)} ${a.task ?? ''} ${a.doing ?? ''}${a.locks.length ? `  locks: ${a.locks.join(', ')}` : ''}${a.unread ? `  unread ${a.unread}` : ''}`)
     return
   }
+  if (cmd === 'wait') return waitForMessages(repo, args)
   if (cmd === 'send') {
     const as = opt(args, '--as', 'lead')
     const [to, ...words] = args
@@ -1102,7 +1143,7 @@ Then, every time (new tab, after a restart, or another CLI when one runs out of 
 ${r ? '' : '\n(The hub is not running yet: node <tools>/hub.mjs start --background in the lead checkout.)'}`)
     return
   }
-  console.error('usage: hub.mjs start [--background] | stop | status | stdio | connect [agent] | send <to> <text> | release <agent> | install-shim')
+  console.error('usage: hub.mjs start [--background] | stop | status | stdio | connect [agent] | wait [agent] [--timeout s] | send <to> <text> | release <agent> | install-shim')
   process.exit(2)
 }
 

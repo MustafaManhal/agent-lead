@@ -3,6 +3,7 @@
 //   pre:  before Edit/Write/MultiEdit/NotebookEdit, refuse the edit when another agent holds a hub lock on the file.
 //   post: after any tool, remind the agent of unread hub messages.
 //   busy: the session started a turn (UserPromptSubmit); idle: it ended one (Stop). The owner's page shows it.
+//   idle, lead only: blocks the stop while lead messages are unread, or while no `hub.mjs wait` is running to wake it.
 // Silent and fast (no network) when the repository has no running hub.
 import { spawnSync } from 'node:child_process'
 import { readFileSync, realpathSync } from 'node:fs'
@@ -63,6 +64,16 @@ async function main() {
       },
     }))
     return
+  }
+  if (mode === 'idle' && agent === 'lead' && !event.stop_hook_active) {
+    // The lead must not go quiet with a report unread, or without a wait that wakes it when one comes.
+    const r = await get(`/api/unread?agent=lead`)
+    const reason = r.count
+      ? `agent-lead hub: ${r.count} unread message(s) for the lead${r.last ? `, latest from ${r.last.from} (${r.last.kind}): "${r.last.text}"` : ''}. Call hub_inbox and handle them (review a report now) before you stop.`
+      : !r.waiting
+        ? 'agent-lead hub: nothing wakes this session when a worker reports. Before you stop, start the wait in the background: Bash with run_in_background true, command `agent-lead-hub wait` (or `node <tools>/hub.mjs wait`). When it exits, call hub_inbox and handle what it printed.'
+        : null
+    if (reason) return void process.stdout.write(JSON.stringify({ decision: 'block', reason }))
   }
   if (mode === 'busy' || mode === 'idle') {
     await fetch(`http://127.0.0.1:${hub.port}/api/presence`, {

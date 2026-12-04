@@ -81,6 +81,12 @@ project still finds the hub: every running hub is listed in `~/.claude/agent-run
    it needs them; the owner reads the page.
 5. The owner's changes and assignments on the page come in as `info` and `instruction` messages from `owner`. Plan marker
    changes made from the page are in the lead checkout: commit them with the next `ship` (or `done.mjs`).
+6. **Keep listening.** The workers reach the lead through the hub, but nothing wakes an idle session by itself. Before
+   every stop, start `agent-lead-hub wait` (= `hub.mjs wait`) in the background (Claude Code: Bash with
+   `run_in_background: true`). It blocks until the lead has unread messages, prints them and exits, and the exit
+   wakes the session: call `hub_inbox`, handle every message (review a report at once), then start the wait again.
+   In Claude Code the plugin's Stop hook enforces this: it blocks the lead's stop while lead messages are unread or
+   no wait is running. `hub.mjs wait worker-2` works the same for any agent; `--timeout s` ends it early.
 
 ## Worker rules (WORKER.md repeats them)
 

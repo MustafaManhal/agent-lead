@@ -393,3 +393,48 @@ test('the owner page: the checklist with live team cards, edits through the hub,
   assert.notEqual(team.page, before)
   assert.match(await readFile(join(h.dir, '.agent-lead/checklist.html'), 'utf8'), /id="team-data"/)
 })
+
+test('the lead hears the workers: "hub.mjs wait" wakes on a message, the Stop hook keeps the lead listening', async (t) => {
+  const h = await setup(t)
+  const hook = (mode, event) =>
+    new Promise((resolve) => {
+      const p = spawn(process.execPath, [GUARD, mode], { cwd: h.dir, env: h.env })
+      let o = ''
+      p.stdout.on('data', (d) => (o += d))
+      p.on('close', () => resolve(o))
+      p.stdin.end(JSON.stringify(event))
+    })
+  const stop = { cwd: h.dir, hook_event_name: 'Stop' }
+
+  // Nothing listening: the lead may not stop.
+  let out = JSON.parse(await hook('idle', stop))
+  assert.equal(out.decision, 'block')
+  assert.match(out.reason, /agent-lead-hub wait/)
+  assert.equal(await hook('idle', { ...stop, stop_hook_active: true }), '', 'never blocks twice in a row')
+
+  // The wait is running: the lead may stop; a report wakes the wait, which prints it.
+  const waiter = spawn(process.execPath, [HUB, 'wait', '--poll-ms', '200'], { cwd: h.dir, env: h.env })
+  let printed = ''
+  waiter.stdout.on('data', (d) => (printed += d))
+  const exited = new Promise((resolve) => waiter.on('close', resolve))
+  for (let i = 0; i < 40 && !(await (await fetch(`${h.url}/api/unread?agent=lead`)).json()).waiting; i++) await sleep(50)
+  assert.equal(await hook('idle', stop), '', 'listening: the stop goes through')
+  await h.call('worker-1', 'hub_send', { to: 'lead', kind: 'report', task: 'M1-1', text: 'Settings screen done; report written.' })
+  assert.equal(await exited, 0)
+  assert.match(printed, /1 unread message\(s\) for lead/)
+  assert.match(printed, /- worker-1 \(report, M1-1\): Settings screen done; report written\./)
+
+  // Unread report: the lead must handle it before it stops; hub_inbox clears it.
+  out = JSON.parse(await hook('idle', stop))
+  assert.equal(out.decision, 'block')
+  assert.match(out.reason, /1 unread message\(s\) for the lead, latest from worker-1 \(report\)/)
+  await h.call('lead', 'hub_inbox', {})
+  assert.equal((await (await fetch(`${h.url}/api/unread?agent=lead`)).json()).count, 0)
+
+  // A timeout ends the wait with a line that says so.
+  const quick = spawn(process.execPath, [HUB, 'wait', 'lead', '--timeout', '1', '--poll-ms', '200'], { cwd: h.dir, env: h.env })
+  let q = ''
+  quick.stdout.on('data', (d) => (q += d))
+  await new Promise((resolve) => quick.on('close', resolve))
+  assert.match(q, /no messages for lead in 1 s/)
+})

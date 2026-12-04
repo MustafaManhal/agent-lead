@@ -213,7 +213,9 @@ and run log; `worker.mjs list` shows them with their state (running, stale, done
 When the project has more than one worker, or the owner wants the live board, run the hub: `node <tools>/hub.mjs
 start --background` in the lead checkout, then work through its MCP tools (`hub_inbox`, `hub_assign`, `hub_send`,
 `hub_agents`, `hub_move`). Read `workflows/hub.md` before the first use in a project: how agents connect, how
-assignments reach a waiting worker, what locks protect and what they cannot.
+assignments reach a waiting worker, what locks protect and what they cannot. Before every stop, start
+`agent-lead-hub wait` in the background: it wakes the session when a worker reports or asks (the Stop hook
+insists). On wake: `hub_inbox`, review the report or answer the question at once, start the wait again.
 
 ## 7. When the worker stops early
 

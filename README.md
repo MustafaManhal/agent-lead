@@ -222,6 +222,8 @@ with the prompt that joins the hub. Then:
   and current step), and the checklist's status and worker menus apply at once: picking a worker sends the prompt;
 - the lead and the workers message each other, and a worker that finished waits for its next instruction instead of
   waiting for you to paste one;
+- a worker's report or question wakes the lead: the lead keeps `agent-lead-hub wait` running in the background, and
+  its exit starts the review (the Stop hook does not let the lead go quiet without it);
 - before editing a file an agent locks it; anyone else who needs that file waits a few seconds for the release.
   Claude Code agents are also stopped by a hook if they forget.
 
