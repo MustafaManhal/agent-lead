@@ -147,7 +147,11 @@ function splitParts(text) {
   return { lead, parts }
 }
 // The first sentence (or the first 170 characters) is what a reader scans; the rest folds into "Details".
+// The plan's size tags (`{easy}`, `{hard}`) are for the lead: the page shows them as a small label, never as text.
+const SIZE = /\s*`?\{(easy|hard)\}`?/g
+const sizeOf = (text) => /`?\{(easy|hard)\}`?/.exec(text)?.[1] ?? null
 function headline(text) {
+  text = text.replace(SIZE, '').trim()
   const m = /^(.{20,170}?[.!?])(\s|$)/.exec(text)
   if (m) return { head: m[1], rest: text.slice(m[1].length).trim() }
   if (text.length <= 190) return { head: text, rest: '' }
@@ -199,6 +203,8 @@ const briefs = PROMPTS.map((p) => ({
   started: Boolean(p.started),
   needs: p.needs ?? [],
   waitFor: p.waitFor ?? null,
+  ...(p.overlap ? { overlap: p.overlap } : {}),
+  forWorker: p.forWorker ?? p.worker ?? null,
   prompt: p.prompt ?? null,
   template: p.template ?? null,
 }))
@@ -206,10 +212,10 @@ for (const i of all) {
   const k = keyOf(i)
   if (k) for (const p of promptsOf(i)) briefs[PROMPTS.indexOf(p)].items.push(k)
 }
-const BOARD = { v: 1, at: PROMPT_DATA?.at ?? null, next: nextItem ? keyOf(nextItem) : null, workers: WORKERS, tasks, briefs, applied: PROMPT_DATA?.applied ?? [] }
+const BOARD = { v: 1, at: PROMPT_DATA?.at ?? null, next: nextItem ? keyOf(nextItem) : null, workers: WORKERS, tasks, briefs, applied: PROMPT_DATA?.applied ?? [], issues: PROMPT_DATA?.issues ?? [] }
 const V = boardView()
 const VIEW = V.resolve(BOARD, [])
-const RO = { editable: false, names: WORKERS.map((w) => w.name) }
+const RO = { editable: false, names: VIEW.workerNames }
 const statusSlot = (k, status, part, next = false) =>
   `<span class="st${part ? ' part' : ''}"${k ? ` data-status-of="${esc(k)}"` : ''}>${V.statusHtml({ key: k, status, next, part })}</span>`
 
@@ -244,11 +250,13 @@ function renderItem(i) {
       : ''
   const doneParts = parts.filter((p) => p.status === 'done').length
   const tally = parts.length ? `<span class="ptally">${doneParts}/${parts.length} parts</span>` : ''
+  const size = sizeOf(i.text)
+  const sizeTag = size ? `<span class="size ${size}" title="Size the lead gave this task">${size}</span>` : ''
   // The task's briefs sit at the task: open ones with the prompt to paste, finished ones with who did them.
   const cls = `item ${i.status}${i === nextItem ? ' next' : ''}${i.depth ? ' sub' : ''}`
   const k = keyOf(i)
   const prompts = k && briefs.some((b) => b.items.includes(k)) ? `<div class="briefs" data-briefs-of="${esc(k)}">${V.taskBriefsHtml(VIEW, k, RO)}</div>` : ''
-  return `<li class="${cls}"${k ? ` id="${esc(k)}"` : ''}>${statusSlot(k, i.status, false, i === nextItem)}<div class="body"><p class="head">${keyChip(k)}${inline(head)}${tally}</p>${partList}${details}${prompts}</div></li>`
+  return `<li class="${cls}"${k ? ` id="${esc(k)}"` : ''}>${statusSlot(k, i.status, false, i === nextItem)}<div class="body"><p class="head">${keyChip(k)}${inline(head)}${tally}${sizeTag}</p>${partList}${details}${prompts}</div></li>`
 }
 
 function renderGroup(g) {
@@ -267,7 +275,8 @@ const sectionHtml = milestones
   .map((s) => {
     const c = count(itemsOf(s))
     const state = stateOf(c)
-    const open = state !== 'done' ? ' open' : ''
+    // Only the milestone in progress opens by default: the rest fold to one line each.
+    const open = s === nextSection || (!nextSection && state !== 'done') ? ' open' : ''
     return `<details class="milestone ${state}${s === nextSection ? ' current' : ''}" id="${s.id}"${open}>
 <summary><span class="tag">${esc(s.tag)}</span><span class="name">${inline(s.name)}</span><span class="tally">${c.done}<small>/${c.done + c.partial + c.todo}</small></span>${bar(c, 'bar slim')}</summary>
 <div class="content">${s.groups.map(renderGroup).join('')}</div>
@@ -296,6 +305,8 @@ const nextHtml = nextItem
 
 // The Workers panel (who does what) and the bar for the owner's changes are rendered by board-view.mjs.
 const panelHtml = briefs.length ? `<section class="panel" id="workers" aria-label="Workers">${V.panelHtml(VIEW, RO)}</section>` : ''
+const attention = V.issuesHtml(VIEW)
+const attentionHtml = `<section class="attention" id="attention" aria-label="Needs attention"${attention ? '' : ' hidden'}>${attention}</section>`
 const openBriefs = VIEW.briefs.filter((b) => b.state !== 'done').length
 const clientCode = `(${String(boardClient)})((${String(boardView)})())`
 if (/<\/script|<!--/i.test(clientCode)) throw new Error('board-view.mjs must not contain "</script" or "<!--"')
@@ -406,21 +417,39 @@ h3 { font: 500 11.5px/1 var(--font-mono); letter-spacing: .07em; text-transform:
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin: 0 4px 0 2px; vertical-align: baseline; }
 .parts .dot { margin: 6px 0 0; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px 16px; display: grid; gap: 10px; }
-.pgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; }
-.pcard { display: grid; gap: 8px; align-content: start; min-width: 0; }
+.size { margin-left: 8px; font: 500 11px/1 var(--font-mono); color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 2px 5px; vertical-align: 2px; }
+.wlist { display: grid; }
+.wrow { display: grid; grid-template-columns: minmax(120px, 180px) 1fr; gap: 6px 14px; padding: 10px 0; border-top: 1px solid var(--line); min-width: 0; }
+.wrow:first-child { border-top: 0; padding-top: 2px; }
+.wname { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; font-size: 12.5px; }
+.wrow.busy .wname .pst { color: var(--done); font-weight: 500; }
+.wbody { display: grid; gap: 6px; min-width: 0; }
+.for { font-size: 12px; color: var(--muted); }
+details.pdet { border-top: 1px solid var(--line); }
+details.pdet > summary { cursor: pointer; padding: 5px 8px; font-size: 12px; color: var(--accent); }
+details.pdet > summary code { color: var(--muted); }
+details.pdet > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.addw { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding-top: 10px; border-top: 1px solid var(--line); font-size: 13px; }
+.addw label { font-weight: 600; }
+.addw input { font: 13px/1 var(--font-mono); color: var(--ink); background: var(--sunken); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; width: 12em; max-width: 100%; }
+.addw input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.addw button { font: 500 12.5px/1 var(--font-body); color: var(--surface); background: var(--accent); border: 0; border-radius: 6px; padding: 7px 12px; cursor: pointer; }
+.addw .muted { flex-basis: 100%; font-size: 12px; color: var(--muted); }
+.attention { background: var(--partial-soft); border: 1px solid color-mix(in srgb, var(--partial) 45%, var(--line)); border-radius: 12px; padding: 12px 16px; display: grid; gap: 6px; font-size: 14px; }
+.attention ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+@media (max-width: 640px) { .wrow { grid-template-columns: 1fr; } }
 .pitem { margin: 0; font-weight: 500; overflow-wrap: anywhere; } .pitem.muted, .by { color: var(--muted); font-weight: 400; }
 .by { margin: 0; font-size: 12.5px; }
 .prompt { border: 1px solid var(--line); border-radius: 8px; background: var(--sunken); min-width: 0; }
 .prompt.report, .prompt.wait { border-style: dashed; }
 .prompt.wait .pst { white-space: normal; }
 .prow { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 6px 8px; font-size: 12.5px; }
-.pcard > .prow { padding: 0; }
 .wk { font: 500 11.5px/1 var(--font-mono); color: var(--accent); background: var(--accent-soft); padding: 4px 6px; border-radius: 5px; }
 .pst { color: var(--muted); }
 .prompt.ready .pst, .prompt.round .pst { color: var(--ink); font-weight: 500; }
 .copy { margin-left: auto; font: 500 12px/1 var(--font-body); color: var(--surface); background: var(--accent); border: 0; border-radius: 6px; padding: 6px 9px; cursor: pointer; }
 .copy:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.prompt pre { margin: 0; padding: 8px 10px; border-top: 1px solid var(--line); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.prompt pre { margin: 0; padding: 8px 10px; font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 .dot.done { background: var(--done); } .dot.partial { background: var(--partial); } .dot.todo { box-shadow: inset 0 0 0 1.5px var(--todo); }
 /* The board: the owner's status and worker menus, and the bar that lists changes waiting for the lead. */
 .chip-sel, .dot-sel, .wsel { appearance: none; -webkit-appearance: none; border: 0; border-radius: 5px; cursor: pointer; max-width: 100%;
@@ -467,6 +496,7 @@ footer { color: var(--muted); font-size: 13px; }
 ${lede ? `<p class="lede">${inline(lede)}</p>` : ''}
 </header>
 <div id="pending" class="pending-bar" role="status" aria-live="polite" hidden></div>
+${attentionHtml}
 <section class="overview" aria-label="Progress">
 <div class="progress"><span class="eyebrow">Progress</span><span class="pct">${pct(total)}%<small>${total.done} of ${all.length} items</small></span>${bar(total)}<div class="counts"><span class="done"><i></i><b>${total.done}</b> done</span><span class="partial"><i></i><b>${total.partial}</b> in progress</span><span class="todo"><i></i><b>${total.todo}</b> not started</span></div></div>
 ${nextHtml}

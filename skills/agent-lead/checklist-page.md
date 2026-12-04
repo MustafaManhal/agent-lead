@@ -26,13 +26,24 @@ it up.
 
 ## 1b. Workers on the page
 
-With briefs in `.agent-lead/briefs/`, the page shows who does what (`tools/prompts.mjs`): a **Workers** panel at the
-top with one card per worker (its task now with the prompt to paste, then the tasks queued after it) and a **Not
-assigned** card (tasks no worker can start yet, each with the reason: "needs M1-2", "files overlap M1-3a
-(worker-2)"). Each open task shows the same prompt with a Copy button. A reported task shows "the lead reviews it"
-instead of a prompt; a review round replaces the prompt with the round's; a ticked task keeps only who did it. `done`
-and `ship` rebuild all of it. Prompts hold file paths (the home folder is written as `~`): fine on a private page,
-worth a look before sharing it.
+With briefs in `.agent-lead/briefs/`, the page shows who does what (`tools/prompts.mjs`), top to bottom:
+
+- **Needs attention** (only when there is something): the issues `prompts.mjs` finds, in plain words. Tasks that
+  share files with a task in progress ("M2-4, M2-5 share files with M2-3 (worker-1): worker-1 takes them after M2-3,
+  one at a time"), workers with nothing they can start and why, reports waiting for the lead's review.
+- **Progress** and the next task.
+- **Workers**: one row per worker (its task now with a Copy button, then what follows it), the tasks not assigned
+  yet (folded), and on the owner's board an **Add a worker** form.
+- The milestones: only the one in progress is open; each task is one row (status, key, title, worker, Copy) with the
+  prompt and the task's details folded under it.
+
+**Every open task has its prompt ready to copy**, waiting ones too: a task with a worker names that worker; a task
+without one names the suggested worker (the worker whose task shares its files, since the two cannot run side by side;
+else the least busy one) and says so ("prompt for worker-1"). Copying that prompt on the owner's board gives the task
+to that worker, so the plan matches what was sent. A waiting task's label keeps its reason ("needs M1-2", "files
+overlap M1-3a (worker-2)"): copying it early is the owner's call. A reported task shows "the lead reviews it"; a review
+round replaces the prompt with the round's; a ticked task keeps only who did it. `done` and `ship` rebuild all of it.
+Prompts hold file paths (the home folder is written as `~`): fine on a private page, worth a look before sharing it.
 
 ## 1c. Task keys
 Every item and part shows its key (`M0-3`, `M0-4a`; `tools/keys.mjs`), the prompts start with `Task <key>.`, and
@@ -42,7 +53,8 @@ status lines, so everyone means the same task. Keys follow plan order: add new i
 ## 1d. The owner's board: status and worker menus
 
 Published with the `db` and `user` capabilities (section 3), the page is the owner's board. Each task has a status
-menu (Not started, In progress, Done) and each open brief a worker menu (Automatic or a worker's name). A change is
+menu (Not started, In progress, Done), each open brief a worker menu (Automatic or a worker's name), and the Workers
+panel an **Add a worker** form (any number of workers; a new one shows at once and can be given tasks). A change is
 saved in the page's own database at once and shows on the page as waiting for the lead, with Undo, until the lead
 applies it. The plan stays the one source of truth: the lead applies the changes, then republishes.
 
@@ -51,7 +63,9 @@ applies it. The plan stays the one source of truth: the lead applies the changes
   1. Artifact `read_db` on the page's URL: `db_op` "list", `collection` "edits", `out_dir` a fresh folder in your
      scratchpad. No files means nothing changed.
   2. `node <skill>/tools/board.mjs apply <out_dir>`: status changes go to the plan's markers (`setStatus`), worker
-     changes to `.agent-lead/briefs/.assign.json` (`prompts.mjs --assign` or `--release`), the page is rebuilt. It
+     changes to `.agent-lead/briefs/.assign.json` (`prompts.mjs --assign` or `--release`), new workers to
+     `tools/worker.mjs add <name>` (a worktree next to the repository, branch `agent-lead/<name>`, the next free port,
+     `workerSetup`; made before the same sync's assignments), the page is rebuilt. It
      prints what it set or skipped, then the `write_db` batches.
   3. Republish the page to the same URL, then delete the handled edits: Artifact `write_db`, `db_op` "batch", the
      printed `writes` (50 per call). Republish first, so the page never shows a change as undone.
@@ -62,6 +76,8 @@ applies it. The plan stays the one source of truth: the lead applies the changes
   - A worker picked for a task is the owner's assignment: it beats the brief's `Worker:` line and automatic
     assignment. A worker given a second task does it after its first (queued), never instead of it.
   - "Automatic" gives the task back to `prompts.mjs` (the brief's pin, else the next free worker).
+  - A worker added on the page is registered with its own checkout and port. Tell the owner where its checkout is;
+    if `workerSetup` failed there, run it yourself (or ask the owner to, with `! <command>`).
 - `board.mjs show <out_dir>` prints the same without changing anything. Handled edit ids are kept in
   `.agent-lead/briefs/.board.json`: an edit applied but not yet deleted is never applied twice.
 - Without the capabilities, in local file mode or for a viewer who cannot write, the page is read-only.

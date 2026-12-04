@@ -24,7 +24,6 @@
   },
   "locks": "/tmp",
   "map": ".agent-lead/repo-map.md",
-  "maxWorkers": 3,
   "sharedFiles": ["packages/i18n/messages/", "src/index.ts"],
   "portBase": 4100,
   "workerSetup": "npm install"

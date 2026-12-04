@@ -3,7 +3,8 @@
 // checklist page shows them at each task with a Copy button, and a "Workers" panel at the top shows what each worker
 // does now and what waits. done.mjs and ship.mjs rebuild it, so a finished task frees its worker for the next one.
 //   node <tools>/prompts.mjs                     each worker's current prompt, then what waits and why
-//   node <tools>/prompts.mjs --all [--worker w]  every open prompt
+//   node <tools>/prompts.mjs --all [--worker w]  every open prompt, waiting tasks included
+//   node <tools>/prompts.mjs --task <key|brief> [--worker w]   one task's prompt, for its worker, the suggested one or w
 //   node <tools>/prompts.mjs --missing           open plan items that have no brief yet
 //   node <tools>/prompts.mjs --assign <key|brief> <worker>   hand a task to a worker by hand (--release <key|brief>
 //                                                gives it back to automatic assignment). A hand-assigned task beats
@@ -23,6 +24,10 @@
 // worker keeps its task until the task is ticked in the plan. A pinned brief goes to its worker in brief order.
 // Each prompt starts with the task key ("M0-3", tools/keys.mjs) and names the worker's checkout and port.
 // Review rounds are <brief>-2.md, -3.md; the worker's report is <brief>.report.md.
+// Every open task has a prompt ready to copy, waiting ones too: it names the task's worker, or the suggested one when
+// the task has none (the worker whose task shares its files, since the two cannot run side by side; else the worker
+// with the fewest open tasks). "overlap" names the task in progress that shares files with a waiting one. The issues
+// list says why work waits: file overlaps, unmet needs, free workers with nothing they can start, reports to review.
 // State of a brief: wait (not handed out yet: shows why) → ready (paste the prompt) → report (the worker reported:
 // review it) → round (paste the review round's prompt) → done (its plan item is ticked). Paths under the home
 // folder are written with "~".
@@ -40,6 +45,7 @@ const all = o.flag('--all')
 const missing = o.flag('--missing')
 const assignArg = o.opt('--assign')
 const releaseArg = o.opt('--release')
+const taskArg = o.opt('--task')
 const dir = abs('.agent-lead/briefs')
 const assignFile = path.join(dir, '.assign.json')
 const tilde = (p) => (p.startsWith(homedir() + path.sep) ? '~' + p.slice(homedir().length) : p)
@@ -151,6 +157,17 @@ for (const w of workerNames) {
   const pick = open.find((e) => !e.worker && reasonsFor(e, busy).length === 0)
   if (pick) { pick.worker = w; saved[pick.brief] = w }
 }
+// A waiting task that shares files with a task in progress can only follow it: name that task and its worker.
+// Only tasks of the milestone in progress: later ones wait for the milestone anyway.
+for (const e of open) {
+  if (e.key && phase && tagOf(e.key) !== phase) continue
+  const busy = active()
+  const c = busy.find((b) => b !== e && b.worker !== e.worker && clash(e.files, b.files))
+  if (c) e.overlap = { key: c.key, brief: c.brief, worker: c.worker }
+}
+const load = (w) => open.filter((e) => e.worker === w).length
+/** Who a prompt names when the task has no worker: the worker it overlaps with, else the least busy one. */
+const suggestFor = (e) => e.overlap?.worker ?? [...workerNames].sort((a, b) => load(a) - load(b) || a.localeCompare(b))[0]
 if (JSON.stringify(saved) !== before && existsSync(dir)) writeFileSync(assignFile, JSON.stringify(saved, null, 1) + '\n')
 
 for (const e of entries) {
@@ -179,10 +196,12 @@ function promptText(e, w, where) {
 }
 const prompts = entries.map((e) => {
   const w = e.worker
-  const prompt = !w || e.state === 'wait' ? null : promptText(e, w, whereOf(w))
+  const forWorker = e.state === 'done' ? null : w ?? suggestFor(e)
+  // Every open task's prompt is ready to copy; a waiting task's prompt starts it before what it waits for.
+  const prompt = forWorker ? promptText(e, forWorker, whereOf(forWorker)) : null
   // The template stays for done tasks too: the owner can reopen a task on the page and give it to any worker.
   const template = promptText(e, '{{worker}}', '{{where}}')
-  return { brief: e.brief, key: e.key, item: e.item, worker: w, size: e.size, round: e.round, state: e.state, openState: e.openState, now: Boolean(e.now), started: e.started, needs: e.needs, ...(e.waitFor ? { waitFor: e.waitFor } : {}), prompt, template }
+  return { brief: e.brief, key: e.key, item: e.item, worker: w, size: e.size, round: e.round, state: e.state, openState: e.openState, now: Boolean(e.now), started: e.started, needs: e.needs, ...(e.waitFor ? { waitFor: e.waitFor } : {}), ...(e.overlap && e.state !== 'done' ? { overlap: e.overlap } : {}), forWorker, prompt, template }
 })
 
 if (jsonOut) {
@@ -191,9 +210,42 @@ if (jsonOut) {
   let applied = []
   try { applied = JSON.parse(readFileSync(path.join(dir, '.board.json'), 'utf8')).applied ?? [] } catch {}
   const workers = workerNames.map((n) => ({ name: n, where: whereOf(n) }))
-  if (prompts.length) writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), workers, entries: prompts, applied }, null, 1) + '\n')
+  if (prompts.length) writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), workers, entries: prompts, applied, issues: issues() }, null, 1) + '\n')
   else rmSync(file, { force: true })
   console.log(`${prompts.length} brief(s): ${prompts.filter((e) => e.state !== 'done').length} open`)
+  process.exit(0)
+}
+const LABEL = { ready: 'paste this prompt', round: 'paste this review round', report: 'reported: the lead reviews it', wait: 'waits', done: 'done' }
+/** Why work waits, in words the owner can act on. */
+function issues() {
+  const out = []
+  const waits = prompts.filter((e) => e.state === 'wait')
+  // One line per task in progress, listing the waiting tasks that share its files.
+  const byTarget = new Map()
+  for (const e of waits.filter((x) => x.overlap)) {
+    const t = e.overlap.key ?? e.overlap.brief
+    byTarget.set(t, [...(byTarget.get(t) ?? []), e])
+  }
+  for (const [t, list] of byTarget) {
+    const w = list[0].overlap.worker
+    const names = list.map((e) => e.key ?? e.brief)
+    out.push({ kind: 'overlap', key: t, worker: w, keys: names, text: `${names.join(', ')} ${names.length > 1 ? 'share' : 'shares'} files with ${t} (${w}): they cannot run side by side, so ${w} takes ${names.length > 1 ? 'them' : 'it'} after ${t}, one at a time.` })
+  }
+  const free = workerNames.filter((w) => !prompts.some((e) => e.worker === w && e.state !== 'done'))
+  if (free.length && waits.length) {
+    const reasons = [...new Set(waits.map((e) => (e.overlap ? 'shares files with a task in progress' : e.waitFor?.startsWith('needs') ? 'needs another task first' : e.waitFor?.startsWith('after') ? 'belongs to a later milestone' : null)).filter(Boolean))]
+    out.push({ kind: 'idle', text: `${free.join(', ')} ${free.length > 1 ? 'have' : 'has'} nothing to do: each of the ${waits.length} waiting task${waits.length > 1 ? 's' : ''} ${reasons.join(' or ') || 'waits'}.` })
+  }
+  for (const e of prompts.filter((x) => x.state === 'report')) out.push({ kind: 'report', key: e.key ?? e.brief, text: `${e.key ?? e.brief} is reported${e.worker ? ` by ${e.worker}` : ''}: the lead reviews it next.` })
+  return out
+}
+if (taskArg) {
+  const e = prompts.find((x) => x.key === taskArg || x.brief === taskArg || x.brief === `${taskArg}.md`)
+  if (!e) { console.log(`no brief for ${taskArg}`); process.exit(2) }
+  if (e.state === 'done') { console.log(`${e.key ?? e.brief} is done`); process.exit(0) }
+  const w = only ?? e.forWorker
+  const full = entries.find((x) => x.brief === e.brief)
+  console.log(`${e.key ?? e.brief} · ${LABEL[e.state]}${e.waitFor ? ` (${e.waitFor})` : ''} · prompt for ${w}${!e.worker && !only ? ' (suggested)' : ''}\n\n${promptText(full, w, whereOf(w))}`)
   process.exit(0)
 }
 if (missing) {
@@ -204,7 +256,6 @@ if (missing) {
   console.log(none.length ? `${none.length} open item(s) without a brief:\n${none.map((t) => `  - ${keyOfText(t) ? keyOfText(t) + ' ' : ''}${t.slice(0, 110)}`).join('\n')}` : `every open item has a brief (${openItems.length} open)`)
   process.exit(none.length ? 1 : 0)
 }
-const LABEL = { ready: 'paste this prompt', round: 'paste this review round', report: 'reported: the lead reviews it', wait: 'waits', done: 'done' }
 const name = (e) => `${e.key ? e.key + ' ' : ''}${e.brief}${e.round > 1 ? ` (round ${e.round})` : ''}`
 if (!prompts.length) console.log('no briefs yet in .agent-lead/briefs/ (write them for the whole phase: SKILL.md section 2b)')
 else {
@@ -224,7 +275,9 @@ else {
   const waiting = prompts.filter((e) => e.state === 'wait' && !e.worker)
   if (waiting.length && !only) {
     console.log(`waiting: ${waiting.length} task(s), handed out in order as workers come free`)
-    for (const e of waiting.slice(0, all ? waiting.length : 6)) console.log(`  ${name(e)} — ${e.waitFor}`)
+    for (const e of waiting.slice(0, all ? waiting.length : 6)) console.log(`  ${name(e)} — ${e.waitFor}${all ? `\n\n  prompt for ${e.forWorker} (suggested):\n${e.prompt}\n` : ''}`)
     if (!all && waiting.length > 6) console.log(`  … ${waiting.length - 6} more (--all)`)
   }
+  const list = only ? [] : issues()
+  if (list.length) console.log(`issues:\n${list.map((i) => `  - ${i.text}`).join('\n')}`)
 }

@@ -4,6 +4,7 @@
 // its shared database, collection "edits":
 //   { field: "status", key: "M2-2", value: "todo" | "partial" | "done", at }
 //   { field: "worker", brief: "14-home.md", key: "M2-2", value: "worker-2" | "", at }   ("" = automatic)
+//   { field: "add-worker", value: "worker-4", at }   a new worker: tools/worker.mjs add makes its checkout and port
 // The lead reads them with the Artifact tool (read_db, db_op "list", collection "edits", out_dir), applies them here,
 // republishes the page, then deletes the applied documents (write_db, db_op "batch"). checklist-page.md section 1d.
 //   node <tools>/board.mjs apply <dir|file.json>...   apply the edits, oldest first: status to the plan's marker,
@@ -62,6 +63,7 @@ const known = (keys, k) => keys.some((i) => i.key === k || i.parts.some((p) => p
 const lines = []
 const ids = []
 const workerEdits = new Map()
+const addEdits = new Map()
 for (const e of edits) {
   ids.push(e.id)
   const who = e.brief ? `${e.key ? e.key + ' ' : ''}(${e.brief})` : e.key ?? '?'
@@ -89,11 +91,22 @@ for (const e of edits) {
       workerEdits.delete(target) // the newest edit for a brief wins
       workerEdits.set(target, { ...e, target })
     }
-  } else lines.push(`skip ${label}: field must be status or worker`)
+  } else if (e.field === 'add-worker') {
+    if (typeof e.value !== 'string' || !/^[A-Za-z0-9_-]{1,40}$/.test(e.value)) lines.push(`skip add worker ${JSON.stringify(e.value)}: a name is letters, digits, - and _`)
+    else addEdits.set(e.value, e)
+  } else lines.push(`skip ${label}: field must be status, worker or add-worker`)
 }
 
 if (command === 'apply') {
   writeFileSync(planPath, plan)
+  // New workers first, so a task given to one of them in the same sync finds it registered.
+  for (const name of addEdits.keys()) {
+    const r = run('node', [path.join(toolsDir, 'worker.mjs'), 'add', name])
+    const out = r.out.trim()
+    if (/already exists/.test(out)) lines.push(`same add worker ${name}: already registered`)
+    else if (r.status !== 0) lines.push(`skip add worker ${name}: ${out.split('\n').pop()}`)
+    else lines.push(`set  add worker ${name}: ${out.split('\n').join('; ')}`)
+  }
   // Assignments go through prompts.mjs, which knows the briefs and keeps .assign.json.
   for (const e of workerEdits.values()) {
     const args = e.value === '' ? ['--release', e.target] : ['--assign', e.target, e.value]
@@ -107,6 +120,7 @@ if (command === 'apply') {
   const kept = [...new Set([...handled, ...ids])].slice(-300)
   writeFileSync(boardFile, JSON.stringify({ applied: kept }, null, 1) + '\n')
 } else {
+  for (const name of addEdits.keys()) lines.push(`would add worker ${name} (worker.mjs add: checkout, branch, port, setup)`)
   for (const e of workerEdits.values()) lines.push(`would set ${e.key ?? e.target} worker → ${e.value || 'automatic'}`)
 }
 

@@ -7,7 +7,7 @@
 //   node <tools>/worker.mjs list               name, path, branch, port, uncommitted files, run state (running/stale/done)
 //   node <tools>/worker.mjs remove <name>      removes a clean worktree (the branch stays)
 //   node <tools>/worker.mjs here               "<name> <port>" for the worktree you are in (agent-run uses it)
-// Limits: "maxWorkers" in the config (default 3) and "portBase" (default 4100). The registry is one JSON file in the
+// Any number of workers: set "maxWorkers" in the config only to cap them. "portBase" (default 4100). The registry is one JSON file in the
 // repository's shared .git folder, so every worktree sees the same list.
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -50,7 +50,7 @@ if (cmd === 'here') {
 } else if (cmd === 'add' && name) {
   if (!/^[\w-]+$/.test(name)) { console.log('a worker name is letters, digits, - and _'); process.exit(2) }
   if (workers.some((w) => w.name === name)) { console.log(`worker ${name} already exists`); process.exit(1) }
-  const max = config.maxWorkers ?? 3
+  const max = config.maxWorkers ?? Infinity
   if (workers.length >= max) { console.log(`already ${workers.length} workers (maxWorkers ${max}): more of them means more merge conflicts and quota use; raise "maxWorkers" in .agent-lead/config.json if you mean it`); process.exit(1) }
   const dir = path.resolve(o.opt('--path') ?? path.join(path.dirname(main), `${path.basename(main)}-${name}`))
   let branch = `agent-lead/${name}`

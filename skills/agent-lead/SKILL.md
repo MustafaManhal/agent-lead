@@ -73,10 +73,12 @@ that no later session has to write one:
   earlier item, say "builds on item NN" instead of a commit hash; fill the hash in when that item lands.
 - `node <skill>/tools/prompts.mjs --missing` must print "every open item has a brief" (it exits 1 otherwise). Only
   then is setup finished. `done`, `ship` and the page build keep the prompts current from then on.
-- The checklist page shows each task's prompt at the task, with a Copy button, and a **Workers** panel at the top
-  with what each worker does now and what is queued. When a task is ticked its prompt folds away and the worker's
+- The checklist page shows every open task's prompt ready to copy (waiting ones name the suggested worker), a
+  **Needs attention** box (file overlaps, idle workers, reports to review) and a **Workers** panel with what each
+  worker does now and what follows. When a task is ticked its prompt folds away and the worker's
   next one moves up. `prompts.mjs` prints the same in the terminal. On the published page the owner sets a task's
-  status and picks its worker with menus; the lead applies those changes at each board sync (`checklist-page.md` 1d).
+  status, picks its worker with menus and adds workers; the lead applies those changes at each board sync
+  (`checklist-page.md` 1d).
 - A new item (a split, a finding, an issue from `intake`) gets its brief in the same turn it enters the checklist.
   A plan change that makes a brief wrong means fixing that brief then, not at hand-over.
 
@@ -203,8 +205,9 @@ and run log; `worker.mjs list` shows them with their state (running, stale, done
 - Review and land one worker at a time, in checklist order: `verify`, review, `ship` in that worktree, `land` its
   branch, then fast-forward the other workers' checkouts when they are clean.
 - A stale worker (silent for two minutes with no end line) crashed or ran out: treat it as section 7.
-- Three workers is the default limit (`maxWorkers`). More workers spend more quota and merge worse; they do not
-  finish a phase faster when its items depend on each other.
+- Any number of workers (set `maxWorkers` in the config only to cap them). More workers spend more quota and merge
+  worse; they do not finish a phase faster when its items depend on each other or share files. Say so when the
+  owner adds one that the Needs attention box shows would sit idle.
 
 ## 7. When the worker stops early
 

@@ -5,10 +5,13 @@
 //
 // Board data (embedded in the page as JSON, id "board-data"):
 //   { v, at, next, workers: [{ name, where }], tasks: [{ key, status, parent? }], briefs: [{ brief, key, title, items,
-//     worker, state, openState, round, now, started, needs, waitFor, prompt, template }], applied: [edit ids] }
+//     worker, state, openState, round, now, started, needs, waitFor, overlap?, forWorker, prompt, template }],
+//     applied: [edit ids], issues: [{ kind, text }] }
+// Every open brief has a prompt to copy: for its worker, else for the suggested one (forWorker).
 // Owner edits (the page's db, collection "edits"; board.mjs applies them):
 //   { field: "status", key, value: "todo" | "partial" | "done", at }
 //   { field: "worker", brief, key, value: "<worker>" | "", at }   ("" gives the task back to automatic assignment)
+//   { field: "add-worker", value: "<name>", at }                   a new worker; the lead sets up its checkout
 
 /** Pure functions from board data (and the owner's edits) to the view and its HTML. */
 export function boardView() {
@@ -18,6 +21,7 @@ export function boardView() {
   const STATE = { ready: 'Paste this prompt', round: 'Paste this review round', report: 'Reported · the lead reviews it', wait: 'Waits', done: 'Done' }
   const keyChip = (k) => (k ? `<span class="key">${esc(k)}</span>` : '')
   const tagOf = (k) => k.replace(/-[^-]*$/, '')
+  const NAME = /^[A-Za-z0-9_-]{1,40}$/
 
   /**
    * The board as the owner sees it: the published state with the owner's edits that the lead has not applied yet.
@@ -26,8 +30,18 @@ export function boardView() {
    */
   function resolve(data, edits) {
     const tasks = new Map(data.tasks.map((t) => [t.key, t]))
-    const names = data.workers.map((w) => w.name)
     const applied = new Set(data.applied || [])
+    // Workers the owner added on the page join the menus at once; the lead sets up their checkouts at the next sync.
+    const known = data.workers.map((w) => w.name)
+    const added = []
+    for (const e of edits || []) {
+      if (!e || typeof e.id !== 'string' || applied.has(e.id) || e.field !== 'add-worker') continue
+      if (typeof e.value !== 'string' || !NAME.test(e.value) || known.includes(e.value)) continue
+      const a = added.find((x) => x.target === e.value)
+      if (a) a.ids.push(e.id)
+      else added.push({ id: `add-worker:${e.value}`, field: 'add-worker', target: e.value, value: e.value, ids: [e.id], at: Number(e.at) || 0, from: null })
+    }
+    const names = [...known, ...added.map((a) => a.target)]
     const briefIds = new Set(data.briefs.map((b) => b.brief))
     // The newest edit per task status and per brief worker; every edit's id is kept for Undo.
     const latest = new Map()
@@ -48,7 +62,7 @@ export function boardView() {
       latest.set(id, p)
     }
     const status = new Map(data.tasks.map((t) => [t.key, t.status]))
-    const pending = []
+    const pending = [...added]
     for (const p of latest.values()) {
       if (p.field !== 'status' || status.get(p.target) === p.value) continue
       pending.push({ ...p, key: p.target, from: status.get(p.target) })
@@ -74,6 +88,9 @@ export function boardView() {
     const workerNames = [...new Set([...names, ...briefs.map((b) => b.worker).filter(Boolean)])].sort()
     const where = (w) => (data.workers.find((x) => x.name === w) || {}).where || `Work only in your own checkout (${w}).`
     const open = briefs.filter((b) => !b.done)
+    const load = (w) => open.filter((x) => x.worker === w).length
+    // Who a prompt names when the task has no worker: the worker whose task shares its files, else the least busy.
+    const suggest = (b) => (b.overlap && workerNames.includes(b.overlap.worker) ? b.overlap.worker : [...workerNames].sort((x, y) => load(x) - load(y) || x.localeCompare(y))[0] || 'worker-1')
     for (const b of briefs) {
       const base = b.base
       b.waitFor = null
@@ -81,6 +98,7 @@ export function boardView() {
         b.state = 'done'
         b.now = false
         b.prompt = null
+        b.forWorker = null
         continue
       }
       const mine = b.worker ? open.filter((x) => x.worker === b.worker) : []
@@ -93,12 +111,13 @@ export function boardView() {
         // The published reason is more precise (milestone, files) while nothing about this task changed.
         if (b.worker === base.worker && base.state === 'wait' && base.waitFor && !b.workerPending) b.waitFor = base.waitFor
       }
-      const same = b.worker === base.worker && b.state === base.state
+      // Every open task has its prompt ready to copy, for its worker or the suggested one.
+      b.forWorker = b.worker || suggest(b)
       const fill = (t, w) => t.split('{{worker}}').join(w).split('{{where}}').join(where(w))
-      b.prompt = b.state === 'ready' || b.state === 'round' ? (same && base.prompt ? base.prompt : b.template && b.worker ? fill(b.template, b.worker) : null) : null
+      b.prompt = base.prompt && (base.forWorker || base.worker) === b.forWorker ? base.prompt : b.template ? fill(b.template, b.forWorker) : base.prompt || null
     }
     pending.sort((a, b) => a.at - b.at)
-    return { status, changed, pending, briefs, workerNames, next: data.next }
+    return { status, changed, pending, briefs, workerNames, added: added.map((a) => a.target), issues: data.issues || [], next: data.next }
   }
 
   /** A task's status: a menu for the owner, else a chip (a dot for a part). */
@@ -114,18 +133,21 @@ export function boardView() {
   /** Who does a brief: a menu for the owner while the task is open, else a label. */
   function workerHtml(b, o) {
     if (o.editable && b.state !== 'done') {
-      const options = [['', 'Automatic'], ...o.names.map((n) => [n, n])]
-      if (b.worker && !o.names.includes(b.worker)) options.push([b.worker, b.worker])
+      const list = o.names || []
+      const options = [['', 'Automatic'], ...list.map((n) => [n, n])]
+      if (b.worker && !list.includes(b.worker)) options.push([b.worker, b.worker])
       return `<select class="wsel${b.workerPending ? ' pending' : ''}" data-field="worker" data-brief="${esc(b.brief)}" data-key="${esc(b.key || '')}" data-ctl="worker:${esc(b.brief)}:${esc(o.at)}" aria-label="Worker for ${esc(b.key || b.brief)}">${options.map(([v, l]) => `<option value="${esc(v)}"${(b.worker || '') === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`
     }
-    return `<span class="wk${b.workerPending ? ' pending' : ''}">${esc(b.worker || 'next free worker')}</span>`
+    return `<span class="wk${b.workerPending ? ' pending' : ''}">${esc(b.worker || 'not assigned')}</span>`
   }
 
   /** One brief: key, worker, state, the brief's file, and the prompt to paste with its Copy button. */
   function briefHtml(b, o) {
-    const quiet = !b.prompt || b.state === 'report' || b.state === 'wait'
     const label = `${STATE[b.state]}${b.round > 1 && b.state !== 'wait' ? ` · round ${b.round}` : ''}${b.state === 'wait' && b.waitFor ? ` · ${esc(b.waitFor)}` : ''}`
-    return `<div class="prompt ${b.state}"><div class="prow">${keyChip(b.key)}${workerHtml(b, o)}<span class="pst">${label}</span><code>${esc(b.brief)}</code>${quiet ? '' : '<button type="button" class="copy">Copy prompt</button>'}</div>${quiet ? '' : `<pre>${esc(b.prompt)}</pre>`}</div>`
+    const who = !b.worker && b.forWorker ? `<span class="for">· prompt for ${esc(b.forWorker)}${o.editable ? ' (copying gives it the task)' : ''}</span>` : ''
+    const copy = b.prompt ? `<button type="button" class="copy" data-brief="${esc(b.brief)}">Copy prompt</button>` : ''
+    const fold = b.prompt ? `<details class="pdet" data-id="p-${esc(o.at)}-${esc(b.brief)}"><summary>Show prompt · <code>${esc(b.brief)}</code></summary><pre>${esc(b.prompt)}</pre></details>` : ''
+    return `<div class="prompt ${b.state}"><div class="prow">${o.key === false ? '' : keyChip(b.key)}${workerHtml(b, o)}<span class="pst">${label}</span>${who}${copy}</div>${fold}</div>`
   }
 
   /** The briefs at one plan item: who did the finished ones, and each open one with its prompt. */
@@ -134,49 +156,64 @@ export function boardView() {
     const done = mine.filter((b) => b.state === 'done')
     const open = mine.filter((b) => b.state !== 'done')
     const by = done.length ? `<p class="by">${done.map((b) => `${keyChip(b.key)}${esc(b.worker || '')}${b.worker ? ' · ' : ''}<code>${esc(b.brief)}</code>`).join(', ')}</p>` : ''
-    return by + open.map((b) => briefHtml(b, { ...o, at: 'task' })).join('')
+    return by + open.map((b) => briefHtml(b, { ...o, at: 'task', key: false })).join('')
   }
 
-  /** The Workers panel: one card per worker (its task now, then what is queued after it), then the tasks not assigned. */
+  /** The Workers panel: one row per worker (its task now, Copy, what follows), the add-worker form, then what waits. */
   function panelHtml(view, o) {
     const open = view.briefs.filter((b) => b.state !== 'done')
-    const p = { ...o, at: 'panel' }
-    const cards = view.workerNames.map((w) => {
+    const p = { ...o, at: 'panel', names: view.workerNames }
+    const rows = view.workerNames.map((w) => {
       const mine = open.filter((b) => b.worker === w)
       const now = mine.find((b) => b.now) || mine[0]
       const rest = mine.filter((b) => b !== now)
-      const state = now ? (now.now ? 'working' : 'waits') : 'free'
+      const isNew = (view.added || []).includes(w)
+      const state = isNew ? 'new · the lead sets up its checkout at the next sync' : now ? (now.now ? 'working' : 'waits') : 'free'
       const body = now
-        ? `<p class="pitem">${keyChip(now.key)}${now.title}</p>${briefHtml(now, p)}`
-        : `<p class="pitem muted">${open.length ? 'Free. The lead hands it the next task that can start.' : 'Nothing left for this worker.'}</p>`
-      const queued = rest.length ? `<details class="more" data-id="queue-${esc(w)}"><summary>${rest.length} queued after it</summary>${rest.map((b) => `<p class="pitem">${keyChip(b.key)}${b.title}</p>${briefHtml(b, p)}`).join('')}</details>` : ''
-      return `<div class="pcard"><div class="prow"><span class="wk">${esc(w)}</span><span class="pst">${state}</span></div>${body}${queued}</div>`
+        ? `<p class="pitem">${keyChip(now.key)}${now.title}</p>${briefHtml(now, { ...p, key: false })}`
+        : `<p class="pitem muted">${open.length ? 'Free: give it a task with a task\'s worker menu, or the lead hands it the next one that can start.' : 'Nothing left.'}</p>`
+      const queued = rest.length ? `<details class="more" data-id="queue-${esc(w)}"><summary>Then ${rest.map((b) => esc(b.key || b.brief)).join(', ')}</summary>${rest.map((b) => `<p class="pitem">${keyChip(b.key)}${b.title}</p>${briefHtml(b, { ...p, key: false })}`).join('')}</details>` : ''
+      return `<div class="wrow${now && now.now ? ' busy' : ''}"><div class="wname"><span class="wk">${esc(w)}</span><span class="pst">${state}</span></div><div class="wbody">${body}${queued}</div></div>`
     })
     const loose = open.filter((b) => !b.worker)
-    if (loose.length) {
-      const list = loose.map((b) => `<div class="loose"><p class="pitem">${keyChip(b.key)}${b.title} <span class="muted">· ${esc(b.waitFor || '')}</span></p>${o.editable ? `<div class="prow">${workerHtml(b, p)}</div>` : ''}</div>`).join('')
-      cards.push(`<div class="pcard"><div class="prow"><span class="wk">Not assigned</span><span class="pst">${loose.length} task${loose.length > 1 ? 's' : ''}</span></div><p class="pitem muted">Each goes to the next free worker once what it needs is done${o.editable ? ', or pick a worker for it' : ''}.</p><details class="more" data-id="loose"><summary>Show the list</summary>${list}</details></div>`)
-    }
-    return `<div class="phead"><span class="eyebrow">Workers · ${open.length} open of ${view.briefs.length} briefs</span></div><div class="pgrid">${cards.join('')}</div>`
+    const add = o.editable
+      ? `<form class="addw" data-ctl="add-worker"><label for="addw-name">Add a worker</label><input id="addw-name" name="name" autocomplete="off" spellcheck="false" pattern="[A-Za-z0-9_-]{1,40}" placeholder="worker-${view.workerNames.length + 1}" aria-describedby="addw-help"><button type="submit">Add</button><span id="addw-help" class="muted">Letters, digits, - and _. The lead makes its checkout and port at the next sync.</span></form>`
+      : ''
+    const waiting = loose.length
+      ? `<details class="more" data-id="loose"><summary>${loose.length} task${loose.length > 1 ? 's' : ''} not assigned yet</summary>${loose.map((b) => `<div class="loose"><p class="pitem">${keyChip(b.key)}${b.title}</p>${briefHtml(b, { ...p, key: false })}</div>`).join('')}</details>`
+      : ''
+    return `<div class="phead"><span class="eyebrow">Workers · ${view.workerNames.length} · ${open.length} open task${open.length === 1 ? '' : 's'}</span></div><div class="wlist">${rows.join('')}</div>${waiting}${add}`
+  }
+
+  /** What needs the owner's eye: the lead's issues (file overlaps, idle workers, reports) as one short list. */
+  function issuesHtml(view) {
+    const list = view.issues || []
+    if (!list.length) return ''
+    return `<span class="eyebrow">Needs attention</span><ul>${list.map((i) => `<li class="${esc(i.kind)}">${esc(i.text)}</li>`).join('')}</ul>`
   }
 
   /** The owner's changes the lead has not applied yet, each with Undo; a short how-to when there are none. */
   function pendingHtml(view, o) {
     const n = view.pending.length
     const row = (c) => {
-      const what = c.field === 'status' ? `status: ${esc(LABEL[c.from])} → <b>${esc(LABEL[c.value])}</b>` : `worker: ${esc(c.from || 'automatic')} → <b>${esc(c.value || 'automatic')}</b>`
+      const what =
+        c.field === 'status'
+          ? `status: ${esc(LABEL[c.from])} → <b>${esc(LABEL[c.value])}</b>`
+          : c.field === 'add-worker'
+            ? `new worker <b>${esc(c.value)}</b>`
+            : `worker: ${esc(c.from || 'automatic')} → <b>${esc(c.value || 'automatic')}</b>`
       const undo = o.editable ? ` <button type="button" class="undo" data-undo="${esc(c.id)}" aria-label="Undo the ${esc(c.field)} change of ${esc(c.key || c.target)}">Undo</button>` : ''
-      return `<li>${keyChip(c.key || c.target)}${what}${undo}</li>`
+      return `<li>${c.field === 'add-worker' ? '' : keyChip(c.key || c.target)}${what}${undo}</li>`
     }
     const head = n
       ? `<p><b>${n} change${n > 1 ? 's' : ''} for the lead.</b> The lead applies ${n > 1 ? 'them' : 'it'} at the next sync (or tell the lead "board changed"). Progress numbers update then.</p><ul>${view.pending.map(row).join('')}</ul>`
       : o.editable
-        ? `<p class="muted">Set a task's status or pick its worker with the menus. The lead applies your changes at the next sync.</p>`
+        ? `<p class="muted">Set a task's status or its worker with the menus, or add a worker. The lead applies your changes at the next sync.</p>`
         : ''
     return head + (o.note ? `<p class="note">${esc(o.note)}</p>` : '')
   }
 
-  return { esc, resolve, statusHtml, briefHtml, taskBriefsHtml, panelHtml, pendingHtml }
+  return { esc, resolve, statusHtml, briefHtml, taskBriefsHtml, panelHtml, issuesHtml, pendingHtml }
 }
 
 /** The page side: loads the owner's edits from the page's db, re-renders the board, saves new edits. */
@@ -184,7 +221,6 @@ export function boardClient(V) {
   const el = document.getElementById('board-data')
   if (!el) return
   const data = JSON.parse(el.textContent)
-  const names = data.workers.map((w) => w.name)
   let edits = []
   let editable = false
   let note = ''
@@ -197,7 +233,7 @@ export function boardClient(V) {
     const active = document.activeElement
     const ctl = active && active.getAttribute ? active.getAttribute('data-ctl') : null
     const opened = new Set([...document.querySelectorAll('details[data-id]')].filter((d) => d.open).map((d) => d.getAttribute('data-id')))
-    const o = { editable, names }
+    const o = { editable, names: view.workerNames }
     for (const slot of document.querySelectorAll('[data-status-of]')) {
       const k = slot.getAttribute('data-status-of')
       const st = view.status.get(k)
@@ -214,6 +250,11 @@ export function boardClient(V) {
     for (const slot of document.querySelectorAll('[data-briefs-of]')) slot.innerHTML = V.taskBriefsHtml(view, slot.getAttribute('data-briefs-of'), o)
     const panel = document.getElementById('workers')
     if (panel) panel.innerHTML = V.panelHtml(view, o)
+    const att = document.getElementById('attention')
+    if (att) {
+      att.innerHTML = V.issuesHtml(view)
+      att.hidden = att.innerHTML === ''
+    }
     const bar = document.getElementById('pending')
     if (bar) {
       bar.innerHTML = V.pendingHtml(view, { editable, note: [note, loadNote].filter(Boolean).join(' ') })
@@ -224,10 +265,12 @@ export function boardClient(V) {
     if (ctl) for (const c of document.querySelectorAll('[data-ctl]')) if (c.getAttribute('data-ctl') === ctl) { c.focus(); break }
   }
 
-  // Copy a worker prompt, with a fallback for pages where the clipboard API is not allowed.
+  // Copy a worker prompt, with a fallback for pages where the clipboard API is not allowed. Copying the prompt of a
+  // task that has no worker gives the task to the worker the prompt names, so the lead's plan matches what was sent.
   async function copy(button) {
     const pre = button.closest('.prompt') && button.closest('.prompt').querySelector('pre')
     if (!pre) return
+    const b = view.briefs.find((x) => x.brief === button.getAttribute('data-brief'))
     let ok = false
     try { await navigator.clipboard.writeText(pre.textContent); ok = true } catch (e) {}
     if (!ok) {
@@ -238,8 +281,12 @@ export function boardClient(V) {
       try { ok = document.execCommand('copy') } catch (e) {}
       t.remove()
     }
-    button.textContent = ok ? 'Copied' : 'Select the text below'
+    button.textContent = ok ? 'Copied' : 'Open "Show prompt" and select it'
     setTimeout(() => { button.textContent = 'Copy prompt' }, 1600)
+    if (ok && b && !b.worker && b.forWorker && db && editable) {
+      note = ''
+      try { await db.collection('edits').add({ field: 'worker', brief: b.brief, key: b.key || '', value: b.forWorker, at: Date.now() }) } catch (e) { note = problem(e); render() }
+    }
   }
   const problem = (e) => {
     const code = e && e.code
@@ -266,6 +313,21 @@ export function boardClient(V) {
     if (c) return void copy(c)
     const u = t.closest('button[data-undo]')
     if (u) undo(u)
+  })
+  document.addEventListener('submit', async (ev) => {
+    const f = ev.target instanceof Element ? ev.target.closest('form.addw') : null
+    if (!f) return
+    ev.preventDefault()
+    const input = f.querySelector('input')
+    const value = (input.value || input.placeholder || '').trim()
+    note = ''
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(value)) note = 'A worker name is letters, digits, - and _ (up to 40).'
+    else if (view.workerNames.includes(value)) note = `There is already a worker called ${value}.`
+    if (note || !db) return void render()
+    try {
+      await db.collection('edits').add({ field: 'add-worker', value, at: Date.now() })
+      input.value = ''
+    } catch (e) { note = problem(e); render() }
   })
   document.addEventListener('change', async (ev) => {
     const s = ev.target instanceof Element ? ev.target.closest('select[data-field]') : null

@@ -116,7 +116,7 @@ test('map lists source files with their exports, and ship keeps it and the hando
 
 test('worker add gives each worker a worktree, branch and port; list, here, limit and remove work', async (t) => {
   const p = await project(t)
-  await writeFile(join(p.dir, '.agent-lead/config.json'), JSON.stringify({ maxWorkers: 2, workerSetup: 'echo port=$AGENT_LEAD_PORT > .port' }))
+  await writeFile(join(p.dir, '.agent-lead/config.json'), JSON.stringify({ maxWorkers: 2, workerSetup: 'echo port=$AGENT_LEAD_PORT > .port' })) // a cap only when the config sets one
   const a = await p.node('worker', 'add', 'alpha')
   assert.equal(a.code, 0, a.out)
   assert.match(a.out, /worker alpha: .*-alpha on agent-lead\/alpha, port 4100/)
@@ -217,7 +217,7 @@ test('prompts follow each brief from ready to reported to round to done, and sho
   const done = await p.node('done', 'Settings screen')
   assert.match(done.out, /2 worker prompt\(s\) open/)
   const page = await readFile(join(p.dir, '.agent-lead/checklist.html'), 'utf8')
-  assert.match(page, /Workers · 2 open of 3 briefs/)
+  assert.match(page, /Workers · 2 · 2 open tasks/)
   assert.equal(visible(page).match(/class="copy"/g).length, 4) // one per worker card in the panel, one per open task
   assert.match(page, /<p class="by"><span class="key">M1-2<\/span>worker-1 · <code>01-settings\.md<\/code><\/p>/)
   assert.match(page, /03-sync\.md/)
@@ -227,6 +227,9 @@ test('prompts follow each brief from ready to reported to round to done, and sho
   assert.deepEqual(board.briefs.map((b) => `${b.brief}:${b.state}:${b.items}`), ['01-settings.md:done:M1-2', '02-export.md:ready:M1-3', '03-sync.md:ready:M1-4'])
   assert.match(board.briefs[1].template, /^Task M1-3\. You are the worker \(\{\{worker\}\}\)\. .* \{\{where\}\} Never commit\./)
   assert.match(page, /<span class="st" data-status-of="M1-3"><span class="chip todo">/)
+  // Size tags show as a label, never as the task's text or as a Details fold of their own.
+  assert.match(page, /CSV\.<span class="size easy" title="Size the lead gave this task">easy<\/span><\/p>/)
+  assert.doesNotMatch(visible(page), /\{easy\}|\{hard\}/)
   assert.match((await p.node('prompts')).out, /worker-1: 1 open, 1 done\n  now: M1-4 03-sync\.md/)
   await writeFile(join(p.dir, 'src/x.ts'), 'export const x = 1\n')
   assert.equal((await p.node('ship', 'Export to CSV', 'feat: export')).code, 0)
@@ -262,11 +265,25 @@ test('prompts hand "Worker: any" tasks to free workers by needs, milestone and f
   const data = JSON.parse(await readFile(json, 'utf8'))
   assert.deepEqual(data.workers.map((w) => w.name), ['w1', 'w2'])
   assert.match(data.workers[0].where, /^Work only in .*\/w1 \(dev server port 4100\)\.$/)
-  assert.equal(data.entries.find((e) => e.key === 'M1-3').prompt, null)
+  // Every open task has a prompt to copy: a waiting one names the worker it would go to.
+  const apply = data.entries.find((e) => e.key === 'M1-3')
+  assert.equal(apply.state, 'wait')
+  assert.equal(apply.forWorker, 'w1')
+  assert.match(apply.prompt, /^Task M1-3\. You are the worker \(w1\)\. .*02-apply\.md\. Work only in .*\/w1 \(dev server port 4100\)\./)
+  // A task that shares files with a task in progress goes to that task's worker, and the issues say so.
+  const layout = data.entries.find((e) => e.key === 'M1-5')
+  assert.deepEqual(layout.overlap, { key: 'M1-4', brief: '03-components.md', worker: 'w2' })
+  assert.equal(layout.forWorker, 'w2')
+  assert.match(data.issues.find((i) => i.kind === 'overlap').text, /^M1-5 shares files with M1-4 \(w2\): they cannot run side by side, so w2 takes it after M1-4/)
+  assert.match((await p.node('prompts')).out, /issues:\n  - M1-5 shares files with M1-4 \(w2\)/)
+  assert.match((await p.node('prompts', '--task', 'M1-5')).out, /^M1-5 · waits \(files overlap M1-4 \(w2\)\) · prompt for w2 \(suggested\)\n\nTask M1-5\. You are the worker \(w2\)/)
+  assert.match((await p.node('prompts', '--task', 'M1-5', '--worker', 'w1')).out, /You are the worker \(w1\)/)
   const page = await run('node', [join(skill, 'plan-page.mjs'), join(p.dir, 'docs/06-implementation-plan.md'), join(p.dir, 'page.html'), '--prompts', json])
   assert.equal(page.code, 0, page.out)
   const html = await readFile(join(p.dir, 'page.html'), 'utf8')
-  assert.match(html, /<span class="wk">Not assigned<\/span><span class="pst">3 tasks<\/span>/)
+  assert.match(html, /<summary>3 tasks not assigned yet<\/summary>/)
+  assert.match(html, /<section class="attention" id="attention" aria-label="Needs attention"><span class="eyebrow">Needs attention<\/span><ul><li class="overlap">M1-5 shares files with M1-4/)
+  assert.equal(visible(html).match(/class="copy"/g).length, 2 + 5 + 3) // the two workers' tasks, every open task, and the three waiting ones in the panel list
   assert.match(html, /Waits · needs M1-2/)
   // Brand directions is ticked: w1 is free and takes the task that needed it; w2 keeps its task.
   await writeFile(join(p.dir, 'docs/06-implementation-plan.md'), plan.replace('- [ ] Brand directions.', '- [x] Brand directions.'))
@@ -327,6 +344,22 @@ test('board apply sets statuses and workers from the owner\'s page edits, once',
   assert.match(again.out, /set  M1-3 \(02-export\.md\) worker → automatic/)
   assert.match(await readFile(join(p.dir, 'docs/06-implementation-plan.md'), 'utf8'), /- \[ \] Export to CSV\./)
   assert.deepEqual(JSON.parse(await readFile(join(p.dir, '.agent-lead/briefs/.assign.json'), 'utf8')), { '01-settings.md': 'w1', '02-export.md': 'w2' })
+  // The owner adds a worker on the page and gives it a task in the same sync: the worker is made first.
+  t.after(() => rm(`${p.dir}-w3`, { recursive: true, force: true }))
+  await p.git('add', '-A')
+  await p.git('commit', '-qm', 'wip')
+  await edit('e7', { field: 'add-worker', value: 'w3', at: 7 })
+  await edit('e8', { field: 'worker', brief: '02-export.md', key: 'M1-3', value: 'w3', at: 8 })
+  await edit('e9', { field: 'add-worker', value: 'bad name', at: 9 })
+  assert.match((await p.node('board', 'show', edits)).out, /would add worker w3 \(worker\.mjs add/)
+  const added = await p.node('board', 'apply', edits)
+  assert.match(added.out, /set  add worker w3: worker w3: .*-w3 on agent-lead\/w3, port 4102/)
+  assert.match(added.out, /skip add worker "bad name"/)
+  assert.match(added.out, /set  M1-3 \(02-export\.md\) worker → w3/)
+  assert.ok(existsSync(`${p.dir}-w3`))
+  const listed = boardData(await readFile(join(p.dir, '.agent-lead/checklist.html'), 'utf8'))
+  assert.deepEqual(listed.workers.map((w) => w.name), ['w1', 'w2', 'w3'])
+  assert.match(listed.workers[2].where, /-w3 \(dev server port 4102\)\.$/)
 })
 
 test('the board view shows the owner\'s pending edits on top of the published state', async () => {
@@ -368,6 +401,25 @@ test('the board view shows the owner\'s pending edits on top of the published st
   assert.match(V.pendingHtml(v, { editable: true }), /2 changes for the lead\./)
   assert.match(V.statusHtml({ key: 'M1-2', status: 'done', pending: true, editable: true }), /<select class="chip-sel done pending" data-field="status" data-key="M1-2"/)
   assert.equal(V.statusHtml({ key: 'M1-2', status: 'todo', next: true }), '<span class="chip todo">Next</span>')
+  // A waiting task has its prompt ready too, for the least busy worker; a worker added on the page shows at once.
+  assert.equal(base.briefs[1].forWorker, 'w2')
+  assert.equal(base.briefs[1].prompt, 'Task {{key}}. You are the worker (w2). Work only in ~/w2. Never commit.')
+  assert.match(V.briefHtml(base.briefs[1], { editable: true, names: ['w1', 'w2'], at: 'task' }), /<span class="for">· prompt for w2 \(copying gives it the task\)<\/span><button type="button" class="copy" data-brief="02\.md">Copy prompt<\/button>/)
+  const grown = V.resolve(data, [
+    { id: 'n1', field: 'add-worker', value: 'w3', at: 1 },
+    { id: 'n2', field: 'add-worker', value: 'w1', at: 2 },
+    { id: 'n3', field: 'add-worker', value: 'no good', at: 3 },
+    { id: 'n4', field: 'worker', brief: '02.md', key: 'M1-3', value: 'w3', at: 4 },
+  ])
+  assert.deepEqual(grown.workerNames, ['w1', 'w2', 'w3'])
+  assert.deepEqual(grown.pending.map((x) => `${x.field}:${x.value}`), ['add-worker:w3', 'worker:w3'])
+  assert.equal(grown.briefs[1].prompt, 'Task {{key}}. You are the worker (w3). Work only in your own checkout (w3). Never commit.')
+  const panel = V.panelHtml(grown, { editable: true })
+  assert.match(panel, /<span class="wk">w3<\/span><span class="pst">new · the lead sets up its checkout at the next sync<\/span>/)
+  assert.match(panel, /<form class="addw" data-ctl="add-worker"><label for="addw-name">Add a worker<\/label><input id="addw-name" [^>]*placeholder="worker-4"/)
+  assert.match(V.pendingHtml(grown, { editable: true }), /new worker <b>w3<\/b> <button type="button" class="undo" data-undo="add-worker:w3"/)
+  assert.equal(V.issuesHtml({ issues: [] }), '')
+  assert.match(V.issuesHtml({ issues: [{ kind: 'idle', text: 'w2 has <nothing>' }] }), /<li class="idle">w2 has &lt;nothing&gt;<\/li>/)
 })
 
 test('task keys name every checklist item and part by milestone and position', async () => {

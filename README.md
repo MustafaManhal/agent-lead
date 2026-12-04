@@ -216,7 +216,7 @@ lives in its own repo: [scan-tool](https://github.com/MustafaManhal/scan-tool). 
 
 | | What happens |
 | --- | --- |
-| Briefs up front | Every brief is written with the checklist, so later sessions never stop to write one. The checklist page shows each task's worker prompt with a Copy button and a Workers panel (each worker's task now, what is queued, what is not assigned yet); it updates when a task is ticked. |
+| Briefs up front | Every brief is written with the checklist, so later sessions never stop to write one. The checklist page shows every open task's worker prompt ready to copy (waiting ones too, for the suggested worker), a Needs attention box (file overlaps, idle workers, reports to review) and a Workers panel where the owner can add any number of workers; it updates when a task is ticked. |
 | Auto-retry | After a Pane run, failing checks go back to the same worker session, up to two times, before the lead reads anything. |
 | `verify` | A script, not a model, checks the report, the brief's file scope, dependencies, secrets and the checks. The lead reads a diff only after it passes. |
 | Repo map | `.agent-lead/repo-map.md`: every source file with its exports, so agents open the right file first. |
