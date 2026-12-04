@@ -341,3 +341,23 @@ test('ensureCli adds the hub once and replaces a setting pinned to one agent', (
   assert.equal(ensureCli('codex', '.', fake('agent-lead-hub\n transport: stdio\n args: stdio')), null)
   assert.equal(calls.length, 1, 'only the check')
 })
+
+test('an open session stays online through long steps without hub calls, and goes offline when it closes', () => {
+  const hub = new Hub()
+  hub.touch('w1')
+  hub.agents.w1.lastSeen = Date.now() - 10 * 60 * 1000
+  assert.equal(hub.list()[0].online, false, 'no call for 10 minutes and no heartbeat')
+  let changes = 0
+  hub.listeners.add(() => changes++)
+  hub.heartbeat('w1')
+  assert.equal(hub.list()[0].online, true)
+  assert.equal(changes, 1, 'coming back online updates the board')
+  assert.ok(Date.now() - hub.agents.w1.lastSeen > 9 * 60 * 1000, 'a heartbeat is not a hub call')
+  hub.heartbeat('w1')
+  assert.equal(changes, 1, 'later heartbeats change nothing')
+  hub.checkOnline()
+  hub.agents.w1.alive = Date.now() - 2 * 60 * 1000
+  hub.checkOnline()
+  assert.equal(hub.list()[0].online, false)
+  assert.equal(changes, 2, 'going offline updates the board')
+})

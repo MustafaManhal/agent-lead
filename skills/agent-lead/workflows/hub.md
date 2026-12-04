@@ -82,6 +82,8 @@ project still finds the hub: every running hub is listed in `~/.claude/agent-run
 
 ## Worker rules (WORKER.md repeats them)
 
+An agent shows online while its session is open (its MCP bridge pings every 30 s), even during long steps with no hub call.
+
 `hub_status` at each step, `hub_lock` before an edit and `hub_unlock` right after, `hub_inbox` between steps,
 `hub_report` when done, then `hub_inbox` with `wait_seconds` 50 again and again until the next instruction.
 

@@ -631,6 +631,13 @@ async function startServer(args) {
         touch(agent)
         return send(res, 200, hub.check(agent, url.searchParams.get('path') ?? ''))
       }
+      if (url.pathname === '/api/ping') {
+        const agent = named(url.searchParams.get('agent'))
+        if (!agent) return send(res, 400, { error: 'agent?' })
+        if (!hub.agents[agent]) touch(agent)
+        hub.heartbeat(agent)
+        return send(res, 200, { ok: true })
+      }
       if (url.pathname === '/api/unread') {
         const agent = named(url.searchParams.get('agent'))
         if (!agent) return send(res, 400, { error: 'agent?' })
@@ -680,7 +687,10 @@ async function startServer(args) {
   writeFileSync(runtimeFile(common), JSON.stringify({ port, pid: process.pid, root, startedAt: new Date().toISOString(), version: VERSION }, null, 1))
   registerHub(common, { port, pid: process.pid, root, project: path.basename(path.basename(common) === '.git' ? path.dirname(common) : root) })
   save()
-  setInterval(() => hub.reap(), 15_000).unref()
+  setInterval(() => {
+    hub.reap()
+    hub.checkOnline()
+  }, 15_000).unref()
   const stop = () => {
     try {
       if (readJson(runtimeFile(common))?.pid === process.pid) writeFileSync(runtimeFile(common), JSON.stringify({ stopped: true, root }))
@@ -732,6 +742,17 @@ async function stdio(args) {
     if (res.status === 202) return null
     return res.json()
   }
+  // Heartbeat while the session is open: the board shows the agent online even during long steps without hub calls.
+  const beat = async () => {
+    if (!named) return
+    try {
+      const port = repo && runningHub(repo.common)?.port
+      if (port) await fetch(`http://127.0.0.1:${port}/api/ping?agent=${encodeURIComponent(named)}`, { signal: AbortSignal.timeout(3000) })
+    } catch {}
+  }
+  setInterval(beat, 30_000).unref()
+  setTimeout(beat, 1000).unref()
+  process.stdin.on('end', () => process.exit(0))
   const toolError = (id, text) => out({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text }] } })
   const rl = readline.createInterface({ input: process.stdin })
   rl.on('line', async (line) => {

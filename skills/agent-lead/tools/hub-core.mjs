@@ -7,6 +7,8 @@ export const MAX_WAIT_S = 55
 export const LOCK_MINUTES = 10
 const MAX_MESSAGES = 500
 const OFFLINE_MS = 3 * 60 * 1000
+// A session's MCP bridge pings every 30 s while the session is open, even when the agent makes no hub call.
+const ALIVE_MS = 90 * 1000
 
 /** The text every agent gets when it connects (MCP `instructions`), and the rules WORKER.md repeats. */
 export const RULES = `You are connected to the agent-lead hub: the lead (boss), the owner and every worker share it.
@@ -113,14 +115,36 @@ export class Hub {
     return a
   }
 
-  /** Every agent with its locks and unread count; "online" means it called the hub in the last 3 minutes. */
+  /** The bridge of `name`'s session is still running. Changes the board only when the agent comes back online. */
+  heartbeat(name) {
+    // Not touch(): a heartbeat is not a hub call, so the time of the last call stays as it was.
+    const a = this.agents[name] ?? this.touch(name)
+    const was = this.isOnline(a)
+    a.alive = now()
+    if (!was) this.changed()
+  }
+
+  isOnline(a) {
+    return (a.lastSeen != null && now() - a.lastSeen < OFFLINE_MS) || (a.alive != null && now() - a.alive < ALIVE_MS)
+  }
+
+  /** Tells the listeners when an agent went offline since the last look (the board shows it at once). */
+  checkOnline() {
+    const on = Object.values(this.agents).filter((a) => this.isOnline(a)).map((a) => a.name).sort().join(',')
+    if (this.lastOnline !== undefined && on !== this.lastOnline) {
+      this.lastOnline = on
+      this.changed()
+    } else this.lastOnline = on
+  }
+
+  /** Every agent with its locks and unread count; "online" means its session is open or it called the hub lately. */
   list() {
     this.reap()
     return Object.values(this.agents)
       .sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name, 'en', { numeric: true }) : a.role === 'lead' ? -1 : b.role === 'lead' ? 1 : a.role.localeCompare(b.role)))
       .map((a) => ({
         ...a,
-        online: a.lastSeen != null && now() - a.lastSeen < OFFLINE_MS,
+        online: this.isOnline(a),
         locks: Object.values(this.locks).filter((l) => l.holder === a.name).map((l) => l.path),
         unread: this.unread(a.name).length,
       }))
