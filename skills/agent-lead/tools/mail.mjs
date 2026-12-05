@@ -250,6 +250,19 @@ export function replyText(text) {
   return out.join('\n').trim()
 }
 
+/**
+ * Whether the receiving server vouches for the sender: DMARC passed (it checks the From domain), or DKIM passed with
+ * a signature by the From domain. No verdict at all fails closed: mail is never taken on trust.
+ */
+export function authPassed(auth, fromDomain) {
+  if (!fromDomain) return false
+  const esc = fromDomain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const dmarc = /\bdmarc=pass\b([^;]*)/.exec(auth)
+  // DMARC checks the From domain itself; when the verdict names it (header.from=), it must be the sender's.
+  if (dmarc && (!/header\.from=/.test(dmarc[1]) || new RegExp(`header\\.from=${esc}(?![\\w.-])`).test(dmarc[1]))) return true
+  return new RegExp(`\\bdkim=pass\\b[^;]*header\\.(?:i=[^\\s;]*@|d=)${esc}(?![\\w.-])`).test(auth)
+}
+
 export const addressOf = (from) => (/<([^>]+)>/.exec(String(from ?? ''))?.[1] ?? String(from ?? '')).trim().toLowerCase()
 
 /**
@@ -286,7 +299,10 @@ export async function imapReplies({ host, port = 993, secure = true, user, pass,
       if (!raw) continue
       const msg = raw.toString('latin1')
       const { headers } = splitHeaders(msg)
-      const auth = (headers['authentication-results'] ?? '').toLowerCase()
+      // Only the topmost Authentication-Results counts: the receiving server (the hub's own mailbox) adds it last, on
+      // top. Lower ones came with the message and a forger writes whatever they like there.
+      const auth = (headers['authentication-results'] ?? '').split('\n')[0].toLowerCase()
+      const fromDomain = addressOf(decodeWords(headers.from)).split('@')[1] ?? ''
       out.push({
         id: `mail-${uid}`,
         from: addressOf(decodeWords(headers.from)),
@@ -294,7 +310,7 @@ export async function imapReplies({ host, port = 993, secure = true, user, pass,
         text: replyText(plainText(msg) ?? ''),
         at: Date.parse(headers.date ?? '') || 0,
         // A forged sender fails these; a real reply from a big provider passes dkim or dmarc.
-        authFailed: Boolean(auth) && !/dkim=pass|dmarc=pass/.test(auth),
+        authFailed: !authPassed(auth, fromDomain),
         messageId: /<[^<>\s]+>/.exec(headers['message-id'] ?? '')?.[0] ?? null,
         references: [...new Set([...(headers.references ?? '').matchAll(/<[^<>\s]+>/g), ...(headers['in-reply-to'] ?? '').matchAll(/<[^<>\s]+>/g)].map((x) => x[0]))],
       })
