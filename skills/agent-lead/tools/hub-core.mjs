@@ -16,7 +16,8 @@ export const RULES = `You are connected to the agent-lead hub: the lead (boss), 
 - Keep your status true: hub_status every time what you do changes (starting the task, each step such as reading,
   building, testing, screenshots, the report; waiting for a lock; blocked), one line with the task key and
   "progress": how much of the task is done, 0 to 100 (your honest guess: reading 10, building 30 to 70, checks 80,
-  report 95). The owner watches it live as a progress bar.
+  report 95). The owner watches it live as a progress bar. If your hub_status has no "progress" field, start "doing"
+  with it instead: "[60%] building the form".
 - Before you edit a file: hub_lock with its repo-relative path(s). If another agent holds it, hub_lock waits for the
   release (up to wait_seconds) and then gives it to you. Edit, then hub_unlock right away; a lock is for the seconds
   you are editing, not for the whole task.
@@ -112,7 +113,15 @@ export class Hub {
 
   setStatus(name, { doing, task, files, state, progress } = {}) {
     const a = this.touch(name)
-    if (typeof doing === 'string') a.doing = doing.slice(0, 500)
+    if (typeof doing === 'string') {
+      // A session whose MCP tool list predates "progress" can still send it: "[60%] building the form".
+      const lead = /^\s*\[(\d{1,3})\s*%\]\s*/.exec(doing)
+      if (lead) {
+        doing = doing.slice(lead[0].length)
+        if (progress === undefined || progress === null || progress === '') progress = Number(lead[1])
+      }
+      a.doing = doing.slice(0, 500)
+    }
     if (task !== undefined) {
       const next = task ? String(task).slice(0, 60) : null
       // A new task starts its progress bar empty; the same task keeps the last value.
