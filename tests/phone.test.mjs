@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { checkConfig, digits, makeProvider, mask, Phone, parseReply, readPhoneConfig, teamLine, writePhoneConfig } from '../skills/agent-lead/tools/phone.mjs'
+import { attributedText, checkConfig, digits, isOwner, makeProvider, mask, Phone, parseReply, readPhoneConfig, teamLine, writePhoneConfig } from '../skills/agent-lead/tools/phone.mjs'
 
 const OWNER = '+1 (555) 010-0000'
 const fake = () => {
@@ -161,4 +161,63 @@ test('providers: the Twilio and gateway requests', async () => {
   const inbox = await an.poll(Date.parse('2026-12-05T09:00:00Z'))
   assert.match(calls[3].url, /\/inbox\?type=SMS&limit=50&from=2026-12-05T09%3A00%3A00\.000Z$/)
   assert.deepEqual(inbox, [{ id: '7', from: '+15550100000', text: 'hi', at: Date.parse('2026-12-05T10:00:00Z') }])
+})
+
+test('owners: a Telegram chat, an Apple ID e-mail or a number; masks for e-mails', () => {
+  assert.equal(isOwner({ provider: 'telegram', telegram: { chatId: 42 } }, '42'), true)
+  assert.equal(isOwner({ provider: 'telegram', telegram: { chatId: 42 } }, '43'), false)
+  assert.equal(isOwner({ provider: 'imessage', to: 'Me@iCloud.com' }, 'me@icloud.com'), true)
+  assert.equal(isOwner({ provider: 'imessage', to: '+1 555 010 0000' }, '+15550100000'), true)
+  assert.equal(isOwner({ provider: 'imessage', to: '' }, ''), false, 'no owner set accepts no one')
+  assert.equal(mask('me@icloud.com'), 'm•••@icloud.com')
+  assert.deepEqual(checkConfig({ provider: 'telegram', telegram: { token: `123456:${'A'.repeat(35)}`, chatId: 42 } }), [])
+  assert.match(checkConfig({ provider: 'telegram', telegram: { token: 'x' } }).join(' '), /token/)
+  if (process.platform === 'darwin') assert.deepEqual(checkConfig({ provider: 'imessage', to: 'me@icloud.com' }), [])
+})
+
+test('imessage: AppleScript sends, chat.db rows become replies, typedstream text is read', async () => {
+  const text = 'yes, ship it'
+  const body = Buffer.concat([Buffer.from('streamtyped\x81NSAttributedString\x00NSObject\x00NSString'), Buffer.from([1, 0x94, 0x84, 1, 0x2b, text.length]), Buffer.from(text), Buffer.from([0x86])]).toString('hex')
+  assert.equal(attributedText(body), text)
+  const long = 'x'.repeat(300)
+  const bodyLong = Buffer.concat([Buffer.from('NSString'), Buffer.from([1, 0x94, 0x84, 1, 0x2b, 0x81]), Buffer.from([300 & 0xff, 300 >> 8]), Buffer.from(long)]).toString('hex')
+  assert.equal(attributedText(bodyLong), long)
+  const calls = []
+  const exec = async (cmd, args) => {
+    calls.push({ cmd, args })
+    if (cmd === 'osascript') return { stdout: '' }
+    const appleNs = (Date.parse('2026-12-05T10:00:00Z') / 1000 - 978_307_200) * 1e9
+    return { stdout: JSON.stringify([{ id: 5, sender: '+15550100000', text: null, body, date: appleNs }, { id: 6, sender: '+15550100000', text: 'status', body: null, date: appleNs }]) }
+  }
+  const p = makeProvider({ provider: 'imessage', to: '+15550100000', imessage: { db: '/tmp/chat.db' } }, undefined, exec)
+  await p.send('hello')
+  assert.equal(calls[0].cmd, 'osascript')
+  assert.deepEqual(calls[0].args.slice(2), ['+15550100000', 'hello'], 'number and text are arguments, never spliced into the script')
+  const got = await p.poll(Date.parse('2026-12-05T09:00:00Z'))
+  assert.deepEqual(calls[1].args.slice(0, 3), ['-readonly', '-json', '/tmp/chat.db'])
+  assert.match(calls[1].args[3], /is_from_me = 0 and m\.date > \d+/)
+  assert.deepEqual(got, [
+    { id: '5', from: '+15550100000', text, at: Date.parse('2026-12-05T10:00:00Z') },
+    { id: '6', from: '+15550100000', text: 'status', at: Date.parse('2026-12-05T10:00:00Z') },
+  ])
+  const denied = makeProvider({ provider: 'imessage', to: '+15550100000' }, undefined, async () => {
+    throw Object.assign(new Error('x'), { stderr: 'Error: unable to open database "chat.db": authorization denied' })
+  })
+  await assert.rejects(denied.poll(0), /Full Disk Access/)
+})
+
+test('telegram: sendMessage to the owner chat, getUpdates confirms what it read', async () => {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : null })
+    if (String(url).includes('sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 9 } }))
+    return new Response(JSON.stringify({ ok: true, result: [{ update_id: 100, message: { chat: { id: 42 }, date: 1_796_000_000, text: '2: rebase' } }, { update_id: 101, message: { chat: { id: 42 }, date: 1_796_000_001, sticker: {} } }] }))
+  }
+  const p = makeProvider({ provider: 'telegram', telegram: { token: `123456:${'A'.repeat(35)}`, chatId: 42 } }, fetchImpl)
+  assert.equal(await p.send('hello'), 9)
+  assert.match(calls[0].url, /\/bot123456:A+\/sendMessage$/)
+  assert.deepEqual(calls[0].body, { chat_id: 42, text: 'hello' })
+  assert.deepEqual(await p.poll(0), [{ id: '100', from: '42', text: '2: rebase', at: 1_796_000_000_000 }])
+  await p.poll(0)
+  assert.match(calls[2].url, /offset=102/)
 })

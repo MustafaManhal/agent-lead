@@ -228,10 +228,11 @@ with the prompt that joins the hub. Then:
 - before editing a file an agent locks it; anyone else who needs that file waits a few seconds for the release.
   Claude Code agents are also stopped by a hook if they forget.
 
-- optional phone texts: `node <skill>/tools/phone.mjs setup` once, with Twilio or a spare Android phone running
-  "SMS Gateway for Android". The hub then texts you when a task or milestone is done, a worker reports or looks
-  stuck, and when the lead needs you; you answer by plain SMS (no internet needed) and the reply reaches the lead,
-  or a worker with "2: …". Off unless you set it up; keys stay in `~/.config/agent-lead/phone.json`.
+- optional phone messages: `node <skill>/tools/phone.mjs setup` once, in your own terminal. Free: iMessage from the
+  Mac's Messages app (signed in with a second Apple ID) or a Telegram bot. Plain SMS with no internet on the phone:
+  Twilio (paid) or a spare Android phone running "SMS Gateway for Android". The hub then messages you when a task or
+  milestone is done, a worker reports or looks stuck, and when the lead needs you; your reply reaches the lead, or a
+  worker with "2: …". Off unless you set it up; keys stay in `~/.config/agent-lead/phone.json`.
 
 Details, and what locks can and cannot prevent across checkouts: `skills/agent-lead/workflows/hub.md`.
 

@@ -1,12 +1,18 @@
 #!/usr/bin/env node
-// Optional phone alerts and replies over plain SMS, so the owner can follow the team and answer the lead with no
-// internet on the phone. Off until the owner runs `phone.mjs setup`; nothing here runs without that file.
+// Optional phone alerts and replies, so the owner can follow the team and answer the lead from the phone. Off until
+// the owner runs `phone.mjs setup`; nothing here runs without that file.
 //
-// Two providers, the owner picks one:
-//   twilio   a Twilio account and number. Alerts go out through the Messages API; the owner's replies are read by
-//            polling the same API (no public webhook, nothing to expose).
-//   android  a spare Android phone with its own SIM running "SMS Gateway for Android" (sms-gate.app) in Local Server
-//            mode on the same Wi-Fi. Alerts go out with POST /message; replies are read from GET /inbox.
+// Four providers, the owner picks one. The first two are plain SMS (no internet needed on the phone):
+//   twilio    a Twilio account and number (paid; a free trial sends only Twilio's fixed templates). Alerts go out
+//             through the Messages API; replies are read by polling the same API (nothing exposed).
+//   android   a spare Android phone with its own SIM running "SMS Gateway for Android" (sms-gate.app) in Local Server
+//             mode on the same Wi-Fi. Alerts go out with POST /message; replies are read from GET /inbox.
+// The other two are free and need internet on the phone (Wi-Fi or mobile data):
+//   imessage  the Mac's Messages app, signed in with a second Apple ID (not the iPhone's), sends iMessages to the
+//             owner's iPhone through AppleScript; replies are read from ~/Library/Messages/chat.db with sqlite3
+//             (macOS only; the app that runs the hub needs Full Disk Access, and Automation for Messages).
+//   telegram  a Telegram bot the owner creates with @BotFather. Alerts go out with sendMessage; replies are read
+//             with getUpdates (nothing exposed). Only the owner's own chat is accepted.
 //
 // The settings, with the keys, live in ~/.config/agent-lead/phone.json (mode 600), outside every repository, so they
 // are never committed. AGENT_LEAD_PHONE_CONFIG points somewhere else (tests).
@@ -24,11 +30,13 @@
 //   node <tools>/phone.mjs status          the settings, keys and numbers masked
 //   node <tools>/phone.mjs on | off        turn the texts on or off without losing the settings
 //   node <tools>/phone.mjs events finished,reports,needsYou,stuck,milestone   which alerts to send
+import { execFile } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 export const EVENTS = {
   finished: 'a task is marked done in the plan',
@@ -64,8 +72,12 @@ export function digits(n) {
   return String(n ?? '').replace(/\D/g, '').replace(/^00/, '')
 }
 
-/** "+15550100000" → "+•••••••000" for logs and the status line. */
+/** "+15550100000" → "+•••••••000" for logs and the status line; an Apple ID e-mail keeps its first letter. */
 export function mask(n) {
+  if (String(n ?? '').includes('@')) {
+    const [user, domain] = String(n).split('@')
+    return `${user.slice(0, 1)}•••@${domain}`
+  }
   const d = digits(n)
   return d ? `+${'•'.repeat(Math.max(0, d.length - 3))}${d.slice(-3)}` : '(none)'
 }
@@ -74,7 +86,19 @@ export function mask(n) {
 export function checkConfig(cfg) {
   const errors = []
   if (!cfg) return ['no settings: run phone.mjs setup']
-  if (digits(cfg.to).length < 8) errors.push('"to" must be your phone number with its country code, for example +15550100000')
+  const phoneTo = digits(cfg.to).length >= 8
+  if (cfg.provider === 'telegram') {
+    const t = cfg.telegram ?? {}
+    if (!/^\d+:[\w-]{20,}$/.test(t.token ?? '')) errors.push('telegram.token must be the token @BotFather gave you (digits, a colon, then letters)')
+    if (!/^-?\d+$/.test(String(t.chatId ?? ''))) errors.push('telegram.chatId is missing: run setup again and send /start to your bot when it asks')
+    return errors
+  }
+  if (cfg.provider === 'imessage') {
+    if (!phoneTo && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(cfg.to ?? ''))) errors.push('"to" must be your iPhone\'s number with its country code, or its Apple ID e-mail')
+    if (process.platform !== 'darwin') errors.push('imessage works only on a Mac')
+    return errors
+  }
+  if (!phoneTo) errors.push('"to" must be your phone number with its country code, for example +15550100000')
   if (cfg.provider === 'twilio') {
     const t = cfg.twilio ?? {}
     if (!/^AC[0-9a-f]{32}$/i.test(t.accountSid ?? '')) errors.push('twilio.accountSid must look like AC followed by 32 hex characters')
@@ -84,14 +108,48 @@ export function checkConfig(cfg) {
     const a = cfg.android ?? {}
     if (!/^https?:\/\/[^/]+/.test(a.url ?? '')) errors.push('android.url must be the gateway address, for example http://192.168.1.20:8080')
     if (!a.username || !a.password) errors.push('android.username and android.password are missing (shown in the app under Local Server)')
-  } else errors.push('provider must be "twilio" or "android"')
+  } else errors.push('provider must be "twilio", "android", "imessage" or "telegram"')
   return errors
 }
+
+/** Whether a reply came from the owner: their Telegram chat, their Apple ID e-mail, or their phone number. */
+export function isOwner(cfg, from) {
+  if (cfg.provider === 'telegram') return String(from) === String(cfg.telegram?.chatId ?? '')
+  if (String(cfg.to ?? '').includes('@')) return String(from ?? '').trim().toLowerCase() === String(cfg.to).trim().toLowerCase()
+  const d = digits(cfg.to)
+  return d.length >= 8 && digits(from) === d
+}
+
+/** The text of a Messages row whose `text` column is empty: newer macOS keeps it in `attributedBody` (typedstream). */
+export function attributedText(hex) {
+  if (!hex) return ''
+  const buf = Buffer.from(hex, 'hex')
+  const at = buf.indexOf('NSString')
+  if (at < 0) return ''
+  let p = at + 'NSString'.length + 5
+  let len = buf[p]
+  if (len === 0x81) {
+    len = buf.readUInt16LE(p + 1)
+    p += 3
+  } else p += 1
+  return buf.subarray(p, p + len).toString('utf8')
+}
+
+const APPLE_EPOCH_S = 978_307_200
+const SEND_IMESSAGE = `on run argv
+  tell application "Messages"
+    set theService to 1st account whose service type = iMessage
+    set theBuddy to participant (item 1 of argv) of theService
+    send (item 2 of argv) to theBuddy
+  end tell
+end run`
+
+const run = promisify(execFile)
 
 const basic = (user, pass) => `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`
 
 /** The provider behind one interface: send(text) and poll(sinceMs) → [{ id, from, text, at }]. */
-export function makeProvider(cfg, fetchImpl = globalThis.fetch) {
+export function makeProvider(cfg, fetchImpl = globalThis.fetch, exec = run) {
   const req = async (url, init) => {
     const res = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(15_000) })
     const raw = await res.text()
@@ -102,7 +160,8 @@ export function makeProvider(cfg, fetchImpl = globalThis.fetch) {
     if (!res.ok) {
       // Twilio's free trial sends only its own fixed templates (error 572006): no custom text until the account is upgraded.
       if (json?.code === 572006) throw new Error('twilio: a trial account can only send Twilio\'s fixed templates, not your own text. Upgrade the account (add a payment method) in the Twilio Console, or use the android provider.')
-      throw new Error(`${cfg.provider} answered ${res.status}${json?.code ? ` (code ${json.code})` : ''}${json?.message ? `: ${json.message}` : ''}`)
+      const why = json?.message ?? json?.description
+      throw new Error(`${cfg.provider} answered ${res.status}${json?.code ? ` (code ${json.code})` : ''}${why ? `: ${why}` : ''}`)
     }
     return { json, headers: res.headers }
   }
@@ -124,6 +183,58 @@ export function makeProvider(cfg, fetchImpl = globalThis.fetch) {
         return (json?.messages ?? [])
           .filter((m) => String(m.direction ?? '').startsWith('inbound'))
           .map((m) => ({ id: m.sid, from: m.from, text: m.body ?? '', at: Date.parse(m.date_sent ?? m.date_created ?? '') || 0 }))
+      },
+    }
+  }
+  if (cfg.provider === 'telegram') {
+    const base = `https://api.telegram.org/bot${cfg.telegram.token}`
+    let offset = 0
+    return {
+      async send(text) {
+        const { json } = await req(`${base}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: cfg.telegram.chatId, text }) })
+        return json?.result?.message_id ?? null
+      },
+      async poll() {
+        // getUpdates with the next offset also confirms the earlier updates, so Telegram drops them.
+        const { json } = await req(`${base}/getUpdates?${new URLSearchParams({ offset: String(offset), timeout: '0', allowed_updates: '["message"]' })}`, {})
+        const list = json?.result ?? []
+        for (const u of list) offset = Math.max(offset, u.update_id + 1)
+        return list
+          .filter((u) => u.message?.text)
+          .map((u) => ({ id: String(u.update_id), from: String(u.message.chat.id), text: u.message.text, at: (u.message.date ?? 0) * 1000 }))
+      },
+    }
+  }
+  if (cfg.provider === 'imessage') {
+    const db = cfg.imessage?.db ?? path.join(homedir(), 'Library', 'Messages', 'chat.db')
+    return {
+      async send(text) {
+        try {
+          await exec('osascript', ['-e', SEND_IMESSAGE, String(cfg.to).trim(), text], { timeout: 20_000 })
+        } catch (e) {
+          const msg = String(e.stderr || e.message)
+          if (/-1743|not allowed|Not authorized/i.test(msg)) throw new Error('imessage: macOS did not let this app control Messages. Allow it in System Settings → Privacy & Security → Automation, then try again.')
+          throw new Error(`imessage: Messages could not send (${msg.trim().split('\n').pop()}). Is Messages signed in to iMessage on this Mac?`)
+        }
+        return null
+      },
+      async poll(sinceMs) {
+        const sinceNs = BigInt(Math.max(0, Math.floor(sinceMs / 1000) - APPLE_EPOCH_S)) * 1_000_000_000n
+        const sql = `select m.ROWID as id, h.id as sender, m.text as text, hex(m.attributedBody) as body, m.date as date from message m join handle h on m.handle_id = h.ROWID where m.is_from_me = 0 and m.date > ${sinceNs} order by m.ROWID limit 50`
+        let out
+        try {
+          out = await exec('sqlite3', ['-readonly', '-json', db, sql], { timeout: 15_000, maxBuffer: 4_000_000 })
+        } catch (e) {
+          const msg = String(e.stderr || e.message)
+          if (/authorization denied|unable to open|operation not permitted/i.test(msg)) throw new Error('imessage: cannot read your replies. Give the app that runs the hub (your terminal, or Claude) Full Disk Access in System Settings → Privacy & Security, then restart the hub.')
+          throw new Error(`imessage: reading Messages failed: ${msg.trim().split('\n').pop()}`)
+        }
+        const rows = String(out.stdout ?? '').trim() ? JSON.parse(out.stdout) : []
+        return rows.map((r) => {
+          const d = Number(r.date) || 0
+          const seconds = d > 1e12 ? d / 1e9 : d
+          return { id: String(r.id), from: r.sender ?? '', text: (r.text ?? '') || attributedText(r.body), at: Math.round((seconds + APPLE_EPOCH_S) * 1000) }
+        })
       },
     }
   }
@@ -282,13 +393,12 @@ export class Phone {
    */
   async pollReplies(hub) {
     const list = await this.provider.poll(this.since)
-    const owner = digits(this.cfg.to)
     const out = []
     for (const m of list.sort((x, y) => x.at - y.at)) {
       if (this.seen.has(m.id)) continue
       this.seen.add(m.id)
       if (m.at && m.at < this.since) continue
-      if (digits(m.from) !== owner) {
+      if (!isOwner(this.cfg, m.from)) {
         out.push({ ignored: 'not the owner' })
         continue
       }
@@ -321,7 +431,13 @@ export class Phone {
  * Wires a Phone into a running hub: reloads the settings every minute (so `phone.mjs on|off|setup` needs no restart),
  * watches the board, the messages and the agents, and polls for replies. Returns a stop function. Never throws.
  */
-export function attachPhone({ hub, project, computeBoard, agentView, log = console.log, file = configPath(), fetchImpl }) {
+export function attachPhone({ hub, project, computeBoard, agentView, log: rawLog = console.log, file = configPath(), fetchImpl }) {
+  // The same problem every tick (no permission, no network) is logged once until it changes.
+  let last = ''
+  const log = (line) => {
+    if (line !== last) rawLog(line)
+    last = line
+  }
   let phone = null
   let sig = ''
   let busy = false
@@ -341,7 +457,7 @@ export function attachPhone({ hub, project, computeBoard, agentView, log = conso
       const keep = phone
       phone = new Phone({ cfg, provider: makeProvider(cfg, fetchImpl), project, log })
       if (keep) Object.assign(phone, { board: keep.board, lastSeq: keep.lastSeq, seen: keep.seen, since: keep.since, alerted: keep.alerted, sentAt: keep.sentAt })
-      log(`phone: texts on (${cfg.provider}, to ${mask(cfg.to)})`)
+      log(`phone: texts on (${cfg.provider}${cfg.provider === 'telegram' ? '' : `, to ${mask(cfg.to)}`})`)
     } catch (e) {
       log(`phone: ${e.message}`)
     }
@@ -404,11 +520,36 @@ async function setup() {
   const old = readPhoneConfig() ?? {}
   console.log(`Phone texts for agent-lead. The answers are saved in ${configPath()} (only you can read it), never in a repository.
 Providers:
-  twilio   a Twilio account and number (paid, works with any phone)
-  android  a spare Android phone with a SIM running "SMS Gateway for Android" in Local Server mode on your Wi-Fi (free)`)
-  const provider = (await ask('Provider (twilio or android)', old.provider ?? 'twilio')).toLowerCase()
-  const to = await ask('Your phone number, with the country code (for example +15550100000)', old.to ?? '')
-  const cfg = { enabled: true, provider, to, events: old.events ?? Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), maxPerHour: old.maxPerHour ?? DEFAULTS.maxPerHour }
+  imessage  free. iMessages from this Mac's Messages app to your iPhone. Messages on the Mac must be signed in with a
+            SECOND Apple ID (not your iPhone's), or your phone gets no alert. Needs internet on the phone.
+  telegram  free. A Telegram bot you make with @BotFather. Any phone with Telegram. Needs internet on the phone.
+  twilio    paid SMS (works with no internet on the phone). A free trial cannot send custom text: upgrade first.
+  android   free SMS through a spare Android phone with its own SIM running "SMS Gateway for Android" on your Wi-Fi.`)
+  const provider = (await ask('Provider (imessage, telegram, twilio or android)', old.provider ?? 'imessage')).toLowerCase()
+  const cfg = { enabled: true, provider, events: old.events ?? Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), maxPerHour: old.maxPerHour ?? DEFAULTS.maxPerHour }
+  if (provider === 'telegram') {
+    const t = old.telegram ?? {}
+    console.log('In Telegram, open @BotFather, send /newbot, pick a name; it answers with a token.')
+    const token = (await ask('Bot token (press Enter to keep the saved one)', '')) || t.token || ''
+    let chatId = t.chatId ?? ''
+    try {
+      const api = (m, q = '') => fetch(`https://api.telegram.org/bot${token}/${m}${q}`).then((r) => r.json())
+      const me = await api('getMe')
+      if (!me.ok) throw new Error(me.description || 'token refused')
+      await ask(`Now open your bot @${me.result.username} in Telegram, press Start (or send /start), then press Enter here`)
+      const up = await api('getUpdates', '?timeout=0')
+      const msg = (up.result ?? []).map((u) => u.message).filter(Boolean).pop()
+      if (msg) chatId = String(msg.chat.id)
+      else console.log('No message from you reached the bot yet; run setup again after you press Start.')
+    } catch (e) {
+      console.log(`Telegram did not answer: ${e.message}`)
+    }
+    cfg.telegram = { token, chatId }
+    cfg.to = ''
+  } else {
+    const label = provider === 'imessage' ? "Your iPhone's number with the country code, or its Apple ID e-mail" : 'Your phone number, with the country code (for example +15550100000)'
+    cfg.to = await ask(label, old.to ?? '')
+  }
   if (provider === 'twilio') {
     const t = old.twilio ?? {}
     cfg.twilio = {
@@ -416,13 +557,16 @@ Providers:
       authToken: (await ask('Twilio Auth Token (press Enter to keep the saved one)', '')) || t.authToken || '',
       from: await ask('Your Twilio phone number (the one that sends)', t.from ?? ''),
     }
-  } else {
+  } else if (provider === 'android') {
     const a = old.android ?? {}
     cfg.android = {
       url: await ask('Gateway address shown in the app (for example http://192.168.1.20:8080)', a.url ?? ''),
       username: await ask('Local Server username', a.username ?? 'sms'),
       password: (await ask('Local Server password (press Enter to keep the saved one)', '')) || a.password || '',
     }
+  } else if (provider === 'imessage') {
+    console.log(`Two macOS permissions, asked once: Automation for Messages (a dialog on the first test), and Full Disk Access
+for the app that runs the hub (System Settings → Privacy & Security → Full Disk Access), so it can read your replies.`)
   }
   rl.close()
   const problems = checkConfig(cfg)
@@ -432,7 +576,7 @@ Providers:
     process.exitCode = 1
     return
   }
-  console.log(`Saved. Texts go to ${mask(cfg.to)}. Send a test: node ${fileURLToPath(import.meta.url)} test`)
+  console.log(`Saved. Texts go to ${provider === 'telegram' ? 'your Telegram chat' : mask(cfg.to)}. Send a test: node ${fileURLToPath(import.meta.url)} test`)
 }
 
 async function main() {
@@ -442,7 +586,7 @@ async function main() {
   if (cmd === 'status' || !cmd) {
     if (!cfg) return console.log(`Phone texts: not set up (optional). Run: node ${fileURLToPath(import.meta.url)} setup`)
     const problems = checkConfig(cfg)
-    console.log(`Phone texts: ${cfg.enabled === false ? 'off' : problems.length ? 'not usable' : 'on'}; provider ${cfg.provider}; to ${mask(cfg.to)}`)
+    console.log(`Phone texts: ${cfg.enabled === false ? 'off' : problems.length ? 'not usable' : 'on'}; provider ${cfg.provider}; to ${cfg.provider === 'telegram' ? 'your Telegram chat' : mask(cfg.to)}`)
     const ev = { ...Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), ...(cfg.events ?? {}) }
     for (const [k, d] of Object.entries(EVENTS)) console.log(`  ${ev[k] ? 'on ' : 'off'}  ${k.padEnd(10)} ${d}`)
     for (const p of problems) console.log(`  problem: ${p}`)
@@ -464,7 +608,15 @@ async function main() {
     const problems = checkConfig(cfg)
     if (problems.length) throw new Error(problems.join('; '))
     await makeProvider(cfg).send('agent-lead: test text. Reply "status" to see the team once the hub runs.')
-    return console.log(`Sent a test text to ${mask(cfg.to)}.`)
+    if (cfg.provider === 'imessage') {
+      // Reading replies needs Full Disk Access: try now, so the owner learns it before the hub needs it.
+      try {
+        await makeProvider(cfg).poll(Date.now() - 60_000)
+      } catch (e) {
+        console.log(e.message)
+      }
+    }
+    return console.log(`Sent a test text to ${cfg.provider === 'telegram' ? 'your Telegram chat' : mask(cfg.to)}.`)
   }
   console.error('usage: phone.mjs setup | test | status | on | off | events finished,reports,needsYou,stuck,milestone')
   process.exit(2)

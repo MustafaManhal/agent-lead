@@ -23,20 +23,26 @@ gets the checklist page live in the browser. It replaces most pasting in Handoff
 
 ## Phone texts (optional)
 
-The owner can follow the team and answer the lead by plain SMS, with no internet on the phone. Off until the owner
-runs `node <tools>/phone.mjs setup` once (the lead offers it at setup and never turns it on by itself). The settings,
-keys included, are saved in `~/.config/agent-lead/phone.json` (mode 600), outside every repository; the lead never
-reads them aloud, logs or commits them, and never sends the owner's number to any other service.
+The owner can follow the team and answer the lead from their phone. Off until the owner runs
+`node <tools>/phone.mjs setup` once in their own terminal (the lead offers it at setup and never turns it on by
+itself). The settings, keys included, are saved in `~/.config/agent-lead/phone.json` (mode 600), outside every
+repository; the lead never reads them aloud, logs or commits them, and never sends the owner's number to any other
+service.
 
-- **Providers.** `twilio`: a Twilio account and number (paid: a free trial sends only Twilio's fixed templates, so upgrade first; works with any phone; replies are read by polling the
-  Twilio API, nothing exposed). `android`: a spare Android phone with its own SIM running "SMS Gateway for Android"
-  (sms-gate.app) in Local Server mode on the same Wi-Fi (free; texts go out with `POST /message`, replies are read
-  from `GET /inbox`).
+- **Providers.** Free, need internet on the phone (Wi-Fi or mobile data):
+  `imessage`: the Mac's Messages app, signed in with a second Apple ID (not the iPhone's, or the phone gets no alert),
+  sends iMessages through AppleScript; replies are read from `~/Library/Messages/chat.db` with `sqlite3`. macOS asks
+  once for Automation (Messages), and the app that runs the hub needs Full Disk Access to read the replies.
+  `telegram`: a bot the owner makes with @BotFather; `sendMessage` out, `getUpdates` in, only the owner's chat.
+  Plain SMS, no internet needed on the phone: `twilio`: a Twilio account and number (paid: a free trial sends only
+  Twilio's fixed templates, so upgrade first; replies are read by polling the Twilio API, nothing exposed).
+  `android`: a spare Android phone with its own SIM running "SMS Gateway for Android" (sms-gate.app) in Local Server
+  mode on the same Wi-Fi (free; `POST /message` out, `GET /inbox` in).
 - **Alerts** (each can be turned off with `phone.mjs events …`): `finished` a task marked done in the plan,
   `reports` a worker reported a task, `needsYou` any message to `owner` (the lead's questions, approvals and owner
   tasks), `stuck` a worker on a task with no hub call for 20 min or waiting for a file for 15 min, `milestone` every
   task of a milestone done. At most 12 texts an hour (`maxPerHour`).
-- **Replies** are read only from the owner's own number. Plain text goes to the lead as an `answer` from `owner`;
+- **Replies** are read only from the owner's own number, Apple ID or Telegram chat. Plain text goes to the lead as an `answer` from `owner`;
   `2: …` or `worker-2: …` goes to that worker, `all: …` to everyone; `status` answers with each agent's task, progress
   and state; `mute` / `unmute` pause the alerts; `help` lists this. Each reply is acknowledged ("Sent to lead.").
 - **The lead's side.** To reach the owner, `hub_send` to `owner` (kind `question` when an answer is needed): with

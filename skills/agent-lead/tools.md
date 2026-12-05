@@ -30,7 +30,7 @@ Write the full path into the project's LEAD.md and briefs (section 4, Commands),
 | `hub.mjs stdio [--agent n]` | MCP over stdio; the agent name comes from `hub_join`, the checkout, or `--agent`. Installed as `~/.claude/agent-runs/agent-lead-hub`. |
 | `agent-lead-hub <n> [cli]` (= `hub.mjs worker`) | Open worker n: start the hub if down, connect the CLI once (user-level, no name in it), start the CLI in the worker's checkout with the join prompt. No CLI: the one it used last. `--print` shows the command. |
 | `hub.mjs connect [agent]` | The MCP settings for Claude Code, Codex, Gemini, Qwen, Cursor, OpenCode and Amp. |
-| `phone.mjs setup \| test \| status \| on \| off \| events <list>` | Optional SMS to the owner's phone (Twilio or an Android gateway phone) and replies back into the hub; settings in `~/.config/agent-lead/phone.json`. See workflows/hub.md "Phone texts". |
+| `phone.mjs setup \| test \| status \| on \| off \| events <list>` | Optional messages to the owner's phone (iMessage from the Mac, Telegram bot, Twilio SMS or an Android gateway phone) and replies back into the hub; settings in `~/.config/agent-lead/phone.json`. See workflows/hub.md "Phone texts". |
 | `hub.mjs send <to> <text> [--as lead]` / `release <agent>` | A message from the shell / drop an agent's locks (`land.mjs` does it after a merge). |
 
 MCP tools: `hub_join` (name yourself; returns `next`), `hub_whoami`, `hub_status` (with `progress` 0 to 100 for the card's bar), `hub_agents`, `hub_send`, `hub_inbox` (waits up to 55 s), `hub_lock`
