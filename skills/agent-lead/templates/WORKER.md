@@ -40,9 +40,9 @@ When your session has the `agent-lead-hub` MCP tools, the lead, the owner and th
   `alsoChangedBy`, another checkout changed that file too: keep your edit small and mention it in the report.
 - `hub_inbox` between steps. The lead's or the owner's instruction comes first once your current step is done;
   "stop" means stop now. Ask the lead with `hub_send` (to "lead", kind "question") instead of guessing.
-- Done: write the report, `hub_report` with two or three lines, then wait for the next instruction: `hub_inbox` with
-  `wait_seconds` 50, again and again, until one arrives. Then do it (it is the next prompt). Never end your turn
-  while you wait: a worker that stops cannot be reached, and the owner has to restart it.
+- Done: write the report, `hub_report` with two or three lines, then do what its answer says. If the hub can wake
+  you, you may stop: a line is typed into your session when a message comes; then call `hub_inbox`. If it cannot,
+  keep calling `hub_inbox` with `wait_seconds` 50 until an instruction arrives. Then do it (it is the next prompt).
 - Never put secrets, keys or passwords in a hub message.
 
 ## The focus rule

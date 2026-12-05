@@ -394,6 +394,64 @@ test('the owner page: the checklist with live team cards, edits through the hub,
   assert.match(await readFile(join(h.dir, '.agent-lead/checklist.html'), 'utf8'), /id="team-data"/)
 })
 
+test('waking: only a sleeping agent is typed into, unless the lead forces it', async () => {
+  const hub = new Hub()
+  hub.setStatus('w1', { state: 'working', doing: 'building' })
+  assert.equal(hub.reach('w1'), null)
+  assert.equal(hub.wake('w1'), null, 'nothing unread')
+  const m = hub.send('lead', { to: 'w1', text: 'more', kind: 'instruction' })
+  assert.equal(hub.wake('w1'), null, 'working: not interrupted')
+  m.wake = true
+  assert.deepEqual(hub.wake('w1'), { id: m.id, force: true })
+  m.wake = false
+  hub.setStatus('w1', { state: 'reported' })
+  assert.deepEqual(hub.wake('w1'), { id: m.id, force: false })
+  await hub.inbox('w1')
+  assert.equal(hub.wake('w1'), null, 'read')
+  const waiting = hub.inbox('w1', 5)
+  assert.equal(hub.reach('w1'), 'inbox')
+  hub.send('lead', { to: 'w1', text: 'now' })
+  assert.equal(hub.wake('w1'), null, 'it gets the message from its wait')
+  await waiting
+  assert.equal(hub.reach('w1'), null)
+})
+
+test('a stopped worker is woken: the wrapper types into the sleeping CLI, and opens it again after it exits', { skip: process.platform === 'win32' }, async (t) => {
+  const h = await setup(t)
+  // A fake CLI: logs its start, sleeps at a prompt until a line is typed, logs it and exits.
+  const log = join(h.base, 'cli.log')
+  const fake = join(h.base, 'fake-cli')
+  await writeFile(fake, `#!/bin/sh\necho start >> '${log}'\necho 'prompt>'\nread line\necho "got $line" >> '${log}'\n`, { mode: 0o755 })
+  const env = { ...h.env, AGENT_LEAD_STAY: '1', AGENT_LEAD_WAKE_POLL: '0.2', AGENT_LEAD_WAKE_QUIET: '0.4', AGENT_LEAD_WAKE_TYPING: '0' }
+  const session = spawn(process.execPath, [HUB, 'worker', '1', fake], { cwd: h.base, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true })
+  t.after(() => {
+    try {
+      process.kill(-session.pid, 'SIGKILL')
+    } catch {}
+  })
+  const read = () => readFile(log, 'utf8').catch(() => '')
+  const until = async (ok) => {
+    for (let i = 0; i < 100; i++) {
+      if (ok(await read())) return
+      await sleep(100)
+    }
+    assert.fail(`timed out; log: ${await read()}`)
+  }
+  await until((x) => x.includes('start'))
+  const unread = async () => (await fetch(`${h.url}/api/unread?agent=worker-1`)).json()
+  for (let i = 0; i < 50 && !(await unread()).wrapped; i++) await sleep(100)
+  const woke = (await h.call('lead', 'hub_wake', { worker: 'worker-1', text: 'second round' })).value
+  assert.equal(woke.reachable, true)
+  await until((x) => /got agent-lead hub: you have a new message/.test(x))
+  assert.doesNotMatch(await read(), /second round/, 'the message text is never typed into the terminal')
+
+  // The CLI has exited. A new instruction opens it again.
+  await h.call('worker-1', 'hub_inbox')
+  await sleep(800)
+  await h.call('lead', 'hub_wake', { worker: 'worker-1', text: 'third round' })
+  await until((x) => x.split('start').length > 2)
+})
+
 test('the lead hears the workers: "hub.mjs wait" wakes on a message, the Stop hook keeps the lead listening', async (t) => {
   const h = await setup(t)
   const hook = (mode, event) =>

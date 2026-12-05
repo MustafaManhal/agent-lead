@@ -7,8 +7,9 @@ gets the checklist page live in the browser. It replaces most pasting in Handoff
   what it is doing, the files it holds locked, and the files its checkout changed that are not landed yet.
 - **Messages both ways.** The lead and the owner send instructions to a worker; a worker asks the lead, reports, or
   tells another worker. Messages wait in the hub until the agent reads them (`hub_inbox`).
-- **Workers wait for work.** A worker that finished calls `hub_inbox` with a wait in a loop. When the lead (or the
-  owner from the page) assigns its next task, the hub sends the worker its prompt and it starts. No pasting.
+- **Workers wait for work, or sleep and get woken.** A worker either calls `hub_inbox` with a wait in a loop, or ends
+  its turn when the hub can wake it. When the lead (or the owner from the page) assigns its next task, the hub sends
+  the worker its prompt and it starts. No pasting.
 - **Short file locks.** Before editing a file an agent calls `hub_lock`. If another agent holds it, the call waits
   for the release (seconds) and then grants it. For Claude Code agents a hook also refuses an edit to a file someone
   else holds. `land.mjs` releases a worker's locks when its branch lands.
@@ -70,6 +71,26 @@ project still finds the hub: every running hub is listed in `~/.claude/agent-run
 - **Cloud agents** (for example a hosted Devin) cannot reach a hub on this Mac. Keep pasting prompts for them; the
   page still shows their tasks.
 
+## Waking a sleeping worker
+
+Messages go both ways even after a worker's turn has ended.
+
+| How the session runs | How it is woken |
+| --- | --- |
+| Opened with `agent-lead-hub <n> <cli>` (any CLI) | The CLI runs inside `wake.py`, a pseudo-terminal wrapper. It types one fixed line ("call hub_inbox") into the sleeping session. If the CLI exits (quota, crash, closed), the terminal stays and opens it again on the next instruction. |
+| Claude Code opened by hand | The Stop hook makes the worker start `agent-lead-hub wait <name>` in the background; its exit wakes the session. |
+| Any other CLI opened by hand, or a cloud agent | Cannot be woken. It must keep calling `hub_inbox`. |
+
+- A message wakes a worker that is idle, waiting, blocked or reported. A worker whose state is still "working" is left
+  alone. When it stopped without reporting (out of quota, gave up), the lead calls `hub_wake <worker> <instruction>`.
+- Use `hub_wake` only on a worker that really stopped: if its CLI is showing an approval question, the typed Enter
+  could answer it.
+- Nothing is typed while the owner has unsent text in the input line or typed in the last 20 seconds. The message
+  itself is never typed, only the fixed wake line.
+- `hub_send`, `hub_assign` and `hub_wake` answer with `delivery`, and `hub_agents` shows `wakeable`.
+- `--no-wake` opens a CLI without the wrapper. Without `python3` (or on Windows) there is no wrapper.
+- A lead in another CLI gets the same with `agent-lead-hub lead <cli>`.
+
 ## The lead's loop with the hub
 
 1. Start of session: `hub.mjs status`, `hub_inbox` (reports, questions, the owner's requests and moves).
@@ -93,9 +114,10 @@ project still finds the hub: every running hub is listed in `~/.claude/agent-run
 An agent shows online while its session is open (its MCP bridge pings every 30 s), even during long steps with no hub call.
 
 `hub_status` at each step, `hub_lock` before an edit and `hub_unlock` right after, `hub_inbox` between steps,
-`hub_report` when done, then `hub_inbox` with `wait_seconds` 50 again and again until the next instruction.
+`hub_report` when done, then do what its answer says: stop (the hub can wake this session) or `hub_inbox` with
+`wait_seconds` 50 again and again until the next instruction.
 
 ## Cost
 
-A waiting worker makes one short tool call about every 50 seconds. Stop a worker (Esc in its session) when there is
-no work for it for a while; its messages wait in the hub.
+A sleeping worker that can be woken costs nothing. One that cannot makes one short tool call about every 50 seconds:
+stop it (Esc) when there is no work for it for a while; its messages wait in the hub.

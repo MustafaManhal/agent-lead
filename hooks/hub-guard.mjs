@@ -3,7 +3,8 @@
 //   pre:  before Edit/Write/MultiEdit/NotebookEdit, refuse the edit when another agent holds a hub lock on the file.
 //   post: after any tool, remind the agent of unread hub messages.
 //   busy: the session started a turn (UserPromptSubmit); idle: it ended one (Stop). The owner's page shows it.
-//   idle, lead only: blocks the stop while lead messages are unread, or while no `hub.mjs wait` is running to wake it.
+//   idle, lead: blocks the stop while lead messages are unread, or while no `hub.mjs wait` is running to wake it.
+//   idle, worker that joined: the same, unless the session runs in the wake wrapper.
 // Silent and fast (no network) when the repository has no running hub.
 import { spawnSync } from 'node:child_process'
 import { readFileSync, realpathSync } from 'node:fs'
@@ -73,6 +74,18 @@ async function main() {
       : !r.waiting
         ? 'agent-lead hub: nothing wakes this session when a worker reports. Before you stop, start the wait in the background: Bash with run_in_background true, command `agent-lead-hub wait` (or `node <tools>/hub.mjs wait`). When it exits, call hub_inbox and handle what it printed.'
         : null
+    if (reason) return void process.stdout.write(JSON.stringify({ decision: 'block', reason }))
+  }
+  if (mode === 'idle' && agent !== 'lead' && !event.stop_hook_active) {
+    // A worker that joined the hub may stop only when something can wake it again.
+    const r = await get(`/api/unread?agent=${encodeURIComponent(agent)}`)
+    const reason = !r.joined
+      ? null
+      : r.count
+        ? `agent-lead hub: ${r.count} unread message(s) for ${agent}. Call hub_inbox and follow them before you stop.`
+        : !r.waiting && !r.wrapped
+          ? `agent-lead hub: nothing can wake ${agent} after this stop. Start the wait in the background: Bash with run_in_background true, command \`agent-lead-hub wait ${agent}\`. When it exits, call hub_inbox and follow what it says.`
+          : null
     if (reason) return void process.stdout.write(JSON.stringify({ decision: 'block', reason }))
   }
   if (mode === 'busy' || mode === 'idle') {

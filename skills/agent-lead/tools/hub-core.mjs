@@ -23,8 +23,9 @@ export const RULES = `You are connected to the agent-lead hub: the lead (boss), 
   current step is done; "stop" means stop now.
 - Done with a task: write the report the brief asks for, hub_report with a short summary, hub_unlock, then wait for
   the next instruction: hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, again and again, until one arrives. Then do it.
-- Never end your turn while you wait for the lead: keep calling hub_inbox. A worker that ends its turn cannot be
-  reached, and the owner has to restart it.
+- Never end your turn while you wait for the lead, unless a hub answer ("next") says the hub can wake you: then you
+  may stop, and a line is typed into your session when a message comes. Otherwise keep calling hub_inbox: a worker
+  that ends its turn without a way to be woken cannot be reached.
 - Ask the lead with hub_send (to "lead") instead of guessing. Never put secrets, keys or passwords in a message.`
 
 const now = () => Date.now()
@@ -57,6 +58,9 @@ export class Hub {
     this.version = 0
     this.listeners = new Set()
     this.waiters = new Set()
+    this.listening = {} // name -> hub_inbox calls waiting right now
+    this.wakers = {} // name -> until when a wake wrapper (wake.py) is polling for it
+    this.waits = {} // name -> until when "hub.mjs wait" is polling for it
   }
 
   toJSON() {
@@ -182,6 +186,8 @@ export class Hub {
       agent.state = 'waiting'
       this.changed()
     }
+    const waits = waitS > 0
+    if (waits) this.listening[name] = (this.listening[name] ?? 0) + 1
     try {
       for (;;) {
         const list = this.unread(name)
@@ -193,9 +199,34 @@ export class Hub {
         await this.waitForChange(until - now(), signal)
       }
     } finally {
+      if (waits) this.listening[name]--
       this.touch(name)
       if (agent.state === 'waiting' && before !== 'waiting') agent.state = before
     }
+  }
+
+  // ---- Waking ---------------------------------------------------------------------------------------------------
+
+  /** How a message reaches `name` without its owner: 'inbox' (waiting now), 'wrapper', 'wait', or null (it cannot). */
+  reach(name) {
+    if (this.listening[name] > 0) return 'inbox'
+    if ((this.wakers[name] ?? 0) > now()) return 'wrapper'
+    if ((this.waits[name] ?? 0) > now()) return 'wait'
+    return null
+  }
+
+  /**
+   * Whether a wrapper should type into `name`'s session now: { id, force } or null. Never while it waits in hub_inbox
+   * (the message arrives by itself) and, unless the lead forced it (hub_wake), never while it says it is working: a
+   * line typed into a working session could answer a question the CLI is asking its owner.
+   */
+  wake(name) {
+    if (this.listening[name] > 0) return null
+    const list = this.unread(name)
+    if (!list.length) return null
+    const force = list.some((m) => m.wake)
+    if (!force && this.agents[name]?.state === 'working') return null
+    return { id: list[list.length - 1].id, force }
   }
 
   /** The last messages to or from `name` (or all of them), newest last, for the board and the lead. */

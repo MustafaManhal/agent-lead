@@ -12,7 +12,9 @@
 //   node <tools>/hub.mjs send <to> <text…> [--as lead]        a message from the command line
 //   node <tools>/hub.mjs release <agent>                      drop every lock an agent holds (land.mjs does this)
 //   node <tools>/hub.mjs install-shim                         ~/.claude/agent-runs/agent-lead-hub (setup.sh runs it)
-//   agent-lead-hub worker <name|N> <cli> [args]               open a worker: its checkout, its CLI, the join prompt
+//   agent-lead-hub worker <name|N> <cli> [args]               open a worker: its checkout, its CLI, the join prompt;
+//                                                              the hub can wake this session later (--no-wake: not)
+//   agent-lead-hub lead <cli>                                 the same for a lead in any CLI
 // Runtime files live in the repository's shared .git folder, so every worktree finds the same hub:
 // agent-lead-hub.json (port, pid, root) and agent-lead-hub-state.json (agents, messages, locks).
 import { spawn, spawnSync } from 'node:child_process'
@@ -217,6 +219,11 @@ export const TOOLS = [
     inputSchema: obj({ task: str('Task key ("M5-2") or brief file ("35-request-detail.md").'), worker: str('Worker name, or "" to unassign.'), note: str('Extra text sent with the prompt.') }, ['task', 'worker']),
   },
   {
+    name: 'hub_wake',
+    description: 'Lead only. Send a worker an instruction and wake it, even when its session ended its turn without reporting (quota, a crash, it simply stopped). The answer says whether it can be reached. Do not use it on a worker that is really working: it types into its session once the screen is quiet.',
+    inputSchema: obj({ worker: str('Worker name.'), text: str('The instruction.'), task: str('Task key it is about, if any.') }, ['worker', 'text']),
+  },
+  {
     name: 'hub_move',
     description: 'Lead only. Set a task\'s status in the plan: todo (Not started), partial (In progress) or done.',
     inputSchema: obj({ task: str('Task key.'), status: { type: 'string', enum: ['todo', 'partial', 'done'] } }, ['task', 'status']),
@@ -356,7 +363,7 @@ async function startServer(args) {
     hub.list().map((a) => {
       const w = registryInfo(a.name)
       const dir = a.checkout ?? w?.path ?? (a.role === 'lead' ? root : null)
-      return { ...a, checkout: dir, port: a.port ?? w?.port ?? null, changed: a.role === 'owner' ? [] : changedFiles(dir) }
+      return { ...a, wakeable: hub.reach(a.name) != null, checkout: dir, port: a.port ?? w?.port ?? null, changed: a.role === 'owner' ? [] : changedFiles(dir) }
     })
   const touch = (name) => {
     const w = registryInfo(name)
@@ -432,6 +439,19 @@ async function startServer(args) {
   // ---- MCP ----
   const ok = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 1) }] })
   const fail = (text) => ({ content: [{ type: 'text', text }], isError: true })
+  const REACH = {
+    inbox: 'delivered: it is waiting in hub_inbox',
+    wrapper: 'its wake wrapper types a wake line into the session as soon as it is quiet',
+    wait: 'its background "agent-lead-hub wait" wakes the session',
+  }
+  const delivery = (name) => REACH[hub.reach(name)] ?? `queued only: nothing can wake ${name}. The owner opens it with "agent-lead-hub ${name} <cli>" (that session can be woken).`
+  /** What a worker with nothing to do is told: stop when the hub can wake it, else keep waiting. */
+  const waitText = (name) => {
+    const how = hub.reach(name)
+    return how === 'wrapper' || how === 'wait'
+      ? 'then you may end your turn: the hub wakes you when a message comes. Call hub_inbox when it does.'
+      : `then hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, again and again, until an instruction arrives; then do it. Do not end your turn: nothing can wake this session.`
+  }
   async function callTool(agent, name, a = {}, signal) {
     const me = touch(agent)
     const lead = me.role === 'lead'
@@ -451,7 +471,8 @@ async function startServer(args) {
         const todo = mine.find((t) => (t.briefState === 'round' || t.briefState === 'ready') && given(t))
         const waiting = mine.find((t) => t.briefState === 'report')
         const unread = hub.unread(agent).length
-        const wait = `then hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, again and again, until an instruction arrives; then do it.`
+        if (name === 'hub_join') me.joined = true
+        const wait = waitText(agent)
         const next = me.role === 'lead'
           ? `You are the lead. hub_inbox for reports and questions${unread ? ` (${unread} unread)` : ''}, hub_agents for everyone.`
           : unread
@@ -473,15 +494,15 @@ async function startServer(args) {
         return ok({ saved: true, state: a2.state, task: a2.task, next: 'Call hub_status again whenever what you do changes; hub_inbox (wait_seconds 0) between steps.' })
       }
       case 'hub_agents':
-        return ok(agentView().map(({ name, role, online, state, task, doing, locks, changed, unread, port }) => ({ name, role, online, state, task, doing, locks, changedNotLanded: changed.slice(0, 40), changedCount: changed.length, unread, port })))
+        return ok(agentView().map(({ name, role, online, state, task, doing, locks, changed, unread, port }) => ({ name, role, online, wakeable: hub.reach(name) != null, state, task, doing, locks, changedNotLanded: changed.slice(0, 40), changedCount: changed.length, unread, port })))
       case 'hub_send': {
         if (a.to !== 'all' && a.to !== 'lead' && a.to !== 'owner' && !hub.agents[a.to] && !registryInfo(a.to)) return fail(`no agent named ${a.to}; hub_agents lists them`)
         const m = hub.send(agent, a)
-        return ok({ sent: m.id, to: m.to })
+        return ok({ sent: m.id, to: m.to, ...(m.to === 'all' || m.to === 'owner' ? {} : { delivery: delivery(m.to) }) })
       }
       case 'hub_inbox': {
         const list = await hub.inbox(agent, Number(a.wait_seconds) || 0, signal)
-        if (!list.length) return ok(`No messages${a.wait_seconds ? ` (waited ${Math.min(Number(a.wait_seconds), MAX_WAIT_S)} s)` : ''}. ${me.role === 'worker' && me.state !== 'working' ? `Waiting for an instruction: call hub_inbox with wait_seconds ${MAX_WAIT_S - 5} again now. Do not end your turn: a worker that stops cannot be reached.` : ''}`.trim())
+        if (!list.length) return ok(`No messages${a.wait_seconds ? ` (waited ${Math.min(Number(a.wait_seconds), MAX_WAIT_S)} s)` : ''}. ${me.role === 'worker' && me.state !== 'working' ? `Waiting for an instruction: ${waitText(agent)}` : ''}`.trim())
         return ok(list.map((m) => ({ from: m.from, kind: m.kind, task: m.task, at: new Date(m.at).toISOString(), text: m.text })))
       }
       case 'hub_lock': {
@@ -508,11 +529,23 @@ async function startServer(args) {
         hub.setStatus(agent, { state: 'reported', doing: `reported${a.task ? ` ${a.task}` : ''}`, task: a.task ?? me.task })
         hub.send(agent, { to: 'lead', kind: 'report', task: a.task ?? me.task, text: a.summary })
         hub.unlock(agent)
-        return ok({ told: 'lead', next: `Wait for the lead's answer now: call hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, and again each time it returns empty, until a message arrives; then do it. Do not end your turn: a worker that stops cannot be reached.` })
+        return ok({ told: 'lead', next: `Wait for the lead's answer: ${waitText(agent)}` })
       }
       case 'hub_assign':
         if (!lead) return fail('only the lead assigns tasks; ask with hub_send to "lead"')
-        return ok(assignTask(agent, a.task, a.worker, a.note))
+        {
+          const r = assignTask(agent, a.task, a.worker, a.note)
+          return ok(r.sent ? { ...r, delivery: delivery(r.worker) } : r)
+        }
+      case 'hub_wake': {
+        if (!lead) return fail('only the lead wakes workers; ask with hub_send to "lead"')
+        const to = agentName(a.worker)
+        if (!hub.agents[to] && !registryInfo(to)) return fail(`no agent named ${to}; hub_agents lists them`)
+        const m = hub.send(agent, { to, text: a.text, kind: 'instruction', task: a.task ?? null })
+        m.wake = true
+        hub.changed()
+        return ok({ sent: m.id, to, reachable: hub.reach(to) != null, delivery: delivery(to) })
+      }
       case 'hub_move':
         if (!lead) return fail('only the lead moves tasks; ask with hub_send to "lead"')
         return ok(moveTask(agent, a.task, a.status))
@@ -702,10 +735,16 @@ async function startServer(args) {
       if (url.pathname === '/api/unread') {
         const agent = named(url.searchParams.get('agent'))
         if (!agent) return send(res, 400, { error: 'agent?' })
-        touch(agent)
-        // "hub.mjs wait" polls with waiter=1: the lead's Stop hook then knows a report will wake the session.
-        hub.waiters ??= {}
-        if (url.searchParams.get('waiter')) hub.waiters[agent] = Date.now() + WAITER_MS
+        const waker = url.searchParams.get('waker')
+        const waiter = url.searchParams.get('waiter')
+        // A wrapper or a wait only watches: it keeps the agent online without counting as a call the agent made.
+        if (waker || waiter) {
+          if (!hub.agents[agent]) touch(agent)
+          hub.heartbeat(agent)
+        } else touch(agent)
+        // "hub.mjs wait" polls with waiter=1 and wake.py with waker=1: a message will then wake the session.
+        if (waiter) hub.waits[agent] = Date.now() + WAITER_MS
+        if (waker) hub.wakers[agent] = Date.now() + WAITER_MS
         const list = hub.unread(agent)
         const last = list[list.length - 1]
         const brief = (m, n) => ({ from: m.from, kind: m.kind, task: m.task ?? null, text: m.text.slice(0, n) })
@@ -713,7 +752,12 @@ async function startServer(args) {
           count: list.length,
           last: last ? brief(last, 160) : null,
           messages: list.slice(-20).map((m) => brief(m, 600)),
-          waiting: (hub.waiters[agent] ?? 0) > Date.now(),
+          lastId: last?.id ?? 0,
+          instructionId: list.filter((m) => m.kind === 'instruction').pop()?.id ?? 0,
+          waiting: (hub.waits[agent] ?? 0) > Date.now(),
+          wrapped: (hub.wakers[agent] ?? 0) > Date.now(),
+          joined: Boolean(hub.agents[agent]?.joined),
+          wake: hub.wake(agent),
         })
       }
       if (req.method !== 'POST') return send(res, 404, { error: 'not found' })
@@ -957,6 +1001,7 @@ async function ensureHub(repo) {
 
 async function startWorker(args) {
   const dry = flag(args, '--print')
+  const noWake = flag(args, '--no-wake')
   const repoArg = opt(args, '--repo', null)
   const [who, ...rest] = args
   let cli = rest.shift() ?? null
@@ -990,14 +1035,59 @@ async function startWorker(args) {
   const note = ensureCli(base, dir)
   if (note) console.log(note)
   console.log(`${name} in ${dir} with ${base}${live ? ` · board http://127.0.0.1:${live.port}/` : ' · the hub did not start (see agent-lead-hub.log)'}`)
-  // The CLI owns the terminal; this process only waits for it (Ctrl-C goes to the CLI).
-  for (const sig of ['SIGINT', 'SIGQUIT', 'SIGTSTP']) process.on(sig, () => {})
-  const child = spawn(cli, argv, { cwd: dir, stdio: 'inherit', env })
-  child.on('error', (e) => {
-    console.error(`could not start ${cli}: ${e.message}`)
-    process.exit(127)
-  })
-  child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)))
+  await runSession({ cli, argv, dir, env, name, repo, wake: !noWake })
+}
+
+/** Whether wake.py can run here (python3 on macOS or Linux). */
+function canWrap() {
+  return process.platform !== 'win32' && spawnSync('python3', ['-c', 'import pty, termios'], { timeout: 10_000 }).status === 0
+}
+
+/**
+ * Runs the CLI until it exits. With waking on, it runs inside wake.py, which types a wake line into a sleeping session;
+ * and when the CLI exits altogether, this stays in the terminal and opens it again on the next instruction.
+ */
+async function runSession({ cli, argv, dir, env, name, repo, wake }) {
+  const wrap = wake && canWrap()
+  if (wake && !wrap) console.log('note: python3 not found, so this session cannot be woken after it ends its turn')
+  const command = wrap ? 'python3' : cli
+  const full = wrap ? [path.join(here, 'wake.py'), '--runtime', runtimeFile(repo.common), '--agent', name, '--', cli, ...argv] : argv
+  const stay = wrap && (process.stdin.isTTY || process.env.AGENT_LEAD_STAY === '1')
+  for (;;) {
+    // The CLI owns the terminal; this process only waits for it (Ctrl-C goes to the CLI).
+    const ignore = () => {}
+    for (const sig of ['SIGINT', 'SIGQUIT', 'SIGTSTP']) process.on(sig, ignore)
+    const code = await new Promise((resolve) => {
+      const child = spawn(command, full, { cwd: dir, stdio: 'inherit', env })
+      child.on('error', (e) => {
+        console.error(`could not start ${cli}: ${e.message}`)
+        resolve(127)
+      })
+      child.on('exit', (c, signal) => resolve(c ?? (signal ? 1 : 0)))
+    })
+    for (const sig of ['SIGINT', 'SIGQUIT', 'SIGTSTP']) process.removeListener(sig, ignore)
+    if (!stay || code === 127) process.exit(code)
+    console.log(`\n${name}: ${path.basename(cli)} ended (exit ${code}). Waiting for the next instruction to open it again. Ctrl-C closes this worker.`)
+    await nextInstruction(repo, name)
+    console.log(`${name}: new instruction, opening ${path.basename(cli)} again`)
+  }
+}
+
+/** Blocks until an instruction newer than the ones already waiting arrives for `name`. */
+async function nextInstruction(repo, name) {
+  const pollMs = Math.max(200, Number(process.env.AGENT_LEAD_WAKE_POLL ?? 3) * 1000)
+  let seen = null
+  for (;;) {
+    const r = runningHub(repo.common)
+    if (r) {
+      try {
+        const j = await (await fetch(`http://127.0.0.1:${r.port}/api/unread?agent=${encodeURIComponent(name)}&waker=1`, { signal: AbortSignal.timeout(5000) })).json()
+        if (seen != null && j.instructionId > seen) return
+        seen ??= j.instructionId
+      } catch {}
+    }
+    await new Promise((res) => setTimeout(res, pollMs))
+  }
 }
 
 // ---- Commands --------------------------------------------------------------------------------------------------
@@ -1103,7 +1193,7 @@ async function main() {
     if (!r) return console.log('hub not running')
     const s = await api('/api/state')
     console.log(`hub: http://127.0.0.1:${r.port}/  root ${s.root}`)
-    for (const a of s.agents) console.log(`  ${a.name.padEnd(12)} ${a.role.padEnd(6)} ${(a.online ? a.state : 'offline').padEnd(9)} ${a.task ?? ''} ${a.doing ?? ''}${a.locks.length ? `  locks: ${a.locks.join(', ')}` : ''}${a.unread ? `  unread ${a.unread}` : ''}`)
+    for (const a of s.agents) console.log(`  ${a.name.padEnd(12)} ${a.role.padEnd(6)} ${(a.online ? a.state : 'offline').padEnd(9)} ${a.task ?? ''} ${a.doing ?? ''}${a.locks.length ? `  locks: ${a.locks.join(', ')}` : ''}${a.unread ? `  unread ${a.unread}` : ''}${a.wakeable ? '  wakeable' : ''}`)
     return
   }
   if (cmd === 'wait') return waitForMessages(repo, args)
