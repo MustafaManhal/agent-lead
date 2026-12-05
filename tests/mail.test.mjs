@@ -188,11 +188,16 @@ test('imap: reads replies without marking them read; the phone answers every rea
     ['Re: Lunch?', '<n1@mail.example.test>'],
   ])
   assert.equal(head(sent.bodies[0], 'References'), '<root@agent-lead> <a1@agent-lead> <r1@mail.example.test>')
-  assert.match(plainText(sent.bodies[0]), /^\[demo\] Got it\. Sent to the lead; the answer comes in this thread\./)
+  assert.match(plainText(sent.bodies[0]), /^Got it\n─+\n\nSent to the lead:\n\n> yes, add it نعم\n\nThe answer comes in this thread\./)
+  assert.match(plainText(sent.bodies[1]), /^Team now\n─+\n\nNo agents\./)
 
-  // The next alert continues the newest conversation: a reply to our last answer, same subject.
-  await phone.notify('finished', 'worker-1 finished M1-2')
+  // The next alert continues the newest conversation: a reply to our last answer, same subject. It is laid out:
+  // heading, text, the team now, then how to reply.
+  await phone.observeAgents([{ name: 'worker-1', role: 'worker', online: true, state: 'working', task: 'M1-3', progress: 40, doing: 'building the form' }])
+  await phone.notify('finished', 'Done: M1-2 Sign-in form')
   const last = sent.bodies.at(-1)
+  assert.equal(plainText(last).split('\n-- \n')[0], 'Task done\n─────────\n\nDone: M1-2 Sign-in form\n\n\nTeam now\n────────\n• worker-1: M1-3 40%, working\n    building the form\n\n')
+  assert.match(plainText(last), /\n-- \nReply to this e-mail:\n {2}plain text +to the lead\n/)
   assert.equal(head(last, 'Subject'), 'Re: Lunch?')
   assert.equal(head(last, 'In-Reply-To'), head(sent.bodies[2], 'Message-ID'))
   assert.equal(head(last, 'References'), `<n1@mail.example.test> ${head(sent.bodies[2], 'Message-ID')}`)

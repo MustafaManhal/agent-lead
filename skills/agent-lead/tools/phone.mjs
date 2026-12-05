@@ -58,6 +58,7 @@ const DEFAULTS = { maxPerHour: 12, pollSeconds: 30, quietMinutes: 20, blockedMin
 // Every text counts toward this, answers to "status" and acks included, so no loop can run up a bill.
 const HARD_MAX_PER_HOUR = 30
 const SMS_MAX = 600
+const EMAIL_MAX = 12_000
 
 export function configPath() {
   return process.env.AGENT_LEAD_PHONE_CONFIG || path.join(homedir(), '.config', 'agent-lead', 'phone.json')
@@ -220,7 +221,7 @@ export function makeProvider(cfg, fetchImpl = globalThis.fetch, exec = run) {
       // app shows them under each other instead of a new subject each time. `thread` is the Phone's { subject, last, refs }.
       async send(text, thread = {}) {
         const base = thread.subject || 'agent-lead'
-        const footer = '\n\n--\nReply here: plain text goes to the lead, "2: …" to worker-2, "all: …" to everyone. "status" for the team, "mute" or "unmute" for the alerts.'
+        const footer = '\n\n\n-- \nReply to this e-mail:\n  plain text       to the lead\n  2: …             to worker-2 (any number)\n  all: …           to everyone\n  status           the team now\n  mute / unmute    pause or resume the alerts'
         return smtpSend({ ...smtp, to: cfg.to, subject: thread.last ? `Re: ${base}` : base, text: `${text}${footer}`, fromName: e.fromName ?? 'agent-lead', inReplyTo: thread.last ?? undefined, references: thread.refs ?? [] })
       },
       async poll(sinceMs) {
@@ -332,6 +333,22 @@ export function teamLine(agents, project) {
 
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 
+/** The team for an e-mail: one line per agent with its task, progress, state and what it is doing. */
+export function teamBlock(agents) {
+  const rows = (agents ?? [])
+    .filter((a) => a.role !== 'owner')
+    .map((a) => {
+      const st = a.online ? a.state || 'idle' : 'offline'
+      const p = typeof a.progress === 'number' && a.task ? ` ${a.progress}%` : ''
+      const doing = a.online && a.doing ? `\n    ${clip(String(a.doing).replace(/\s+/g, ' '), 140)}` : ''
+      return `• ${a.name}: ${a.task ? `${a.task}${p}, ` : ''}${st}${doing}`
+    })
+  return rows.join('\n') || 'No agents.'
+}
+
+// E-mail headings per alert kind: the first line of the body says what the e-mail is about.
+const TITLES = { finished: 'Task done', reports: 'Waiting for review', needsYou: 'Message for you', stuck: 'A worker needs a look', milestone: 'Milestone done' }
+
 /** "Re: Fwd: [demo] agent-lead" → "[demo] agent-lead": the subject a thread is known by. */
 export const baseSubject = (s) => String(s ?? '').replace(/^\s*((re|fwd?|aw|sv|antw|رد)\s*(\[\d+\])?\s*:\s*)+/i, '').trim()
 
@@ -386,12 +403,16 @@ export class Phone {
   }
 
   /** Texts the owner when this kind of alert is on and the hour's budget allows it. Returns whether it went out. */
-  async notify(event, text) {
+  async notify(event, text, { title } = {}) {
     if (!this.allowed(event)) return false
-    return this.text(text)
+    return this.text(text, { title: title ?? TITLES[event], team: true })
   }
 
-  async text(text, { budget = true } = {}) {
+  /**
+   * Sends one text. By e-mail it is laid out: a heading (`title`), the text, then (with `team`) the team now; the
+   * subject already names the project, so no "[project]" prefix and no SMS length cap.
+   */
+  async text(text, { budget = true, title = null, team = false } = {}) {
     const t = this.now()
     this.sentAt = this.sentAt.filter((x) => t - x < 3_600_000)
     this.allSentAt = this.allSentAt.filter((x) => t - x < 3_600_000)
@@ -401,7 +422,9 @@ export class Phone {
     }
     if (budget) this.sentAt.push(t)
     this.allSentAt.push(t)
-    const body = clip(`${this.project ? `[${this.project}] ` : ''}${text}`, SMS_MAX)
+    const body = this.email
+      ? clip(`${title ? `${title}\n${'─'.repeat(Math.min(40, title.length))}\n\n` : ''}${text}${team && this.agents ? `\n\n\nTeam now\n────────\n${teamBlock(this.agents)}` : ''}`, EMAIL_MAX)
+      : clip(`${this.project ? `[${this.project}] ` : ''}${text}`, SMS_MAX)
     this.sentTexts.set(body.trim(), t)
     for (const [k, at] of this.sentTexts) if (t - at > 86_400_000) this.sentTexts.delete(k)
     try {
@@ -441,13 +464,19 @@ export class Phone {
     const fresh = messages.filter((m) => m.id > this.lastSeq)
     this.lastSeq = Math.max(this.lastSeq, last)
     for (const m of fresh) {
-      if (m.to === 'owner' && m.from !== 'owner') await this.notify('needsYou', `${m.from}${m.kind === 'question' ? ' asks' : ''}: ${clip(m.text, 400)}${m.kind === 'question' ? ' (reply to this text)' : ''}`)
-      else if (m.kind === 'report' && m.to === 'lead') await this.notify('reports', `${m.from} finished ${m.task ?? 'a task'}, waits for review: ${clip(m.text, 200)}`)
+      if (m.to === 'owner' && m.from !== 'owner') {
+        if (this.email) await this.notify('needsYou', `${m.text}${m.kind === 'question' ? '\n\n(This needs your answer: reply to this e-mail.)' : ''}`, { title: m.kind === 'question' ? `${m.from} asks you` : `From ${m.from}` })
+        else await this.notify('needsYou', `${m.from}${m.kind === 'question' ? ' asks' : ''}: ${clip(m.text, 400)}${m.kind === 'question' ? ' (reply to this text)' : ''}`)
+      } else if (m.kind === 'report' && m.to === 'lead') {
+        if (this.email) await this.notify('reports', `${m.from} finished ${m.task ?? 'a task'}. The lead reviews it next.\n\n${clip(m.text, 1500)}`, { title: `${m.from} finished ${m.task ?? 'a task'}` })
+        else await this.notify('reports', `${m.from} finished ${m.task ?? 'a task'}, waits for review: ${clip(m.text, 200)}`)
+      }
     }
   }
 
   /** Workers that look stuck: quiet too long while on a task, or waiting for a file too long. One text per spell. */
   async observeAgents(agents) {
+    this.agents = agents
     const t = this.now()
     for (const a of agents) {
       if (a.role !== 'worker' || !a.task) continue
@@ -508,8 +537,8 @@ export class Phone {
         }
         continue
       }
-      if (r.command === 'status') await this.text(teamLine(agents, ''), { budget: false })
-      else if (r.command === 'help') await this.text('Reply with plain text to answer the lead. "2: text" or "worker-2: text" to a worker, "all: text" to everyone. "status" for the team, "mute" or "unmute" for the alerts.', { budget: false })
+      if (r.command === 'status') await this.text(this.email ? teamBlock(agents) : teamLine(agents, ''), { budget: false, title: 'Team now' })
+      else if (r.command === 'help') await this.text('Reply with plain text to answer the lead. "2: text" or "worker-2: text" to a worker, "all: text" to everyone. "status" for the team, "mute" or "unmute" for the alerts.', { budget: false, title: 'How to reply' })
       else if (r.command === 'mute') {
         this.muted = true
         await this.text('Alerts paused. Text "unmute" to turn them back on.', { budget: false })
@@ -520,7 +549,7 @@ export class Phone {
         hub.send('owner', { to: r.to, kind: r.to === 'lead' ? 'answer' : 'instruction', text: `(${this.cfg.provider === 'email' ? 'by e-mail' : 'by text message'}) ${r.text}` })
         if (this.cfg.ack) {
           const who = r.to === 'all' ? 'everyone' : r.to === 'lead' ? 'the lead' : r.to
-          await this.text(this.email ? `Got it. Sent to ${who}; the answer comes in this thread.` : `Sent to ${r.to}.`, { budget: false })
+          await this.text(this.email ? `Sent to ${who}:\n\n> ${clip(r.text, 300).replace(/\n/g, '\n> ')}\n\nThe answer comes in this thread.` : `Sent to ${r.to}.`, { budget: false, title: 'Got it' })
         }
       }
       out.push(r)
