@@ -10,7 +10,11 @@
 //   mac-sms   free SMS from the Mac's Messages app through an iPhone that holds a SIM and has Text Message Forwarding
 //             to this Mac (same Apple ID). The owner's other phone gets real SMS and replies without internet.
 //             Same code path as imessage (AppleScript out, chat.db in), with the SMS service.
-// The other two are free and need internet on the phone (Wi-Fi or mobile data):
+// The others are free and need internet on the phone (Wi-Fi or mobile data):
+//   email     two mailboxes: the hub's own mailbox (Gmail with an app password, or any SMTP 465 / IMAP 993 account)
+//             sends each alert as one email to the owner's address and reads the owner's replies from its inbox
+//             (tools/mail.mjs). Only mail from the owner's address, on a "[project]" subject, that does not fail
+//             DKIM/DMARC, counts as a reply.
 //   imessage  the Mac's Messages app, signed in with a second Apple ID (not the iPhone's), sends iMessages to the
 //             owner's iPhone through AppleScript; replies are read from ~/Library/Messages/chat.db with sqlite3
 //             (macOS only; the app that runs the hub needs Full Disk Access, and Automation for Messages).
@@ -40,6 +44,7 @@ import path from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { imapReplies, smtpSend } from './mail.mjs'
 
 export const EVENTS = {
   finished: 'a task is marked done in the plan',
@@ -98,6 +103,15 @@ export function checkConfig(cfg) {
     if (!/^-?\d+$/.test(String(t.chatId ?? ''))) errors.push('telegram.chatId is missing: run setup again and send /start to your bot when it asks')
     return errors
   }
+  if (cfg.provider === 'email') {
+    const e = cfg.email ?? {}
+    const mail = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+    if (!mail.test(String(cfg.to ?? ''))) errors.push('"to" must be your own e-mail address (where the alerts go)')
+    if (!mail.test(String(e.user ?? ''))) errors.push('email.user must be the hub mailbox address (it sends and reads)')
+    if (!e.pass) errors.push('email.pass is missing: for Gmail, an app password (Google Account → Security → App passwords)')
+    if (e.user && cfg.to && String(e.user).toLowerCase() === String(cfg.to).toLowerCase()) errors.push('use two different mailboxes: the hub mailbox and your own')
+    return errors
+  }
   if (cfg.provider === 'mac-sms') {
     if (!phoneTo) errors.push('"to" must be the phone number that gets the texts, with its country code')
     if (process.platform !== 'darwin') errors.push('mac-sms works only on a Mac')
@@ -118,7 +132,7 @@ export function checkConfig(cfg) {
     const a = cfg.android ?? {}
     if (!/^https?:\/\/[^/]+/.test(a.url ?? '')) errors.push('android.url must be the gateway address, for example http://192.168.1.20:8080')
     if (!a.username || !a.password) errors.push('android.username and android.password are missing (shown in the app under Local Server)')
-  } else errors.push('provider must be "imessage", "mac-sms", "telegram", "twilio" or "android"')
+  } else errors.push('provider must be "email", "mac-sms", "imessage", "telegram", "twilio" or "android"')
   return errors
 }
 
@@ -193,6 +207,22 @@ export function makeProvider(cfg, fetchImpl = globalThis.fetch, exec = run) {
         return (json?.messages ?? [])
           .filter((m) => String(m.direction ?? '').startsWith('inbound'))
           .map((m) => ({ id: m.sid, from: m.from, text: m.body ?? '', at: Date.parse(m.date_sent ?? m.date_created ?? '') || 0 }))
+      },
+    }
+  }
+  if (cfg.provider === 'email') {
+    const e = cfg.email
+    const smtp = { host: e.smtpHost ?? 'smtp.gmail.com', port: e.smtpPort ?? 465, secure: e.secure !== false, user: e.user, pass: e.pass }
+    const imap = { host: e.imapHost ?? 'imap.gmail.com', port: e.imapPort ?? 993, secure: e.secure !== false, user: e.user, pass: e.pass }
+    return {
+      async send(text) {
+        const first = text.split('\n')[0]
+        const subject = first.length > 90 ? `${first.slice(0, 89)}…` : first
+        const footer = '\n\n--\nReply to this e-mail: plain text goes to the lead, "2: …" to worker-2, "all: …" to everyone. "status" for the team, "mute" or "unmute" for the alerts.'
+        return smtpSend({ ...smtp, to: cfg.to, subject, text: `${text}${footer}`, fromName: e.fromName ?? 'agent-lead' })
+      },
+      async poll(sinceMs) {
+        return imapReplies({ ...imap, from: cfg.to, sinceMs })
       },
     }
   }
@@ -306,7 +336,9 @@ const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
  */
 export class Phone {
   constructor({ cfg, provider, project = '', now = () => Date.now(), log = () => {} }) {
-    this.cfg = { ...DEFAULTS, ...cfg, events: { ...Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), ...(cfg.events ?? {}) } }
+    // E-mail: no "Sent to lead." mail after every reply, and a slower poll (IMAP logs in each time).
+    const byProvider = cfg.provider === 'email' ? { ack: false, pollSeconds: 60 } : {}
+    this.cfg = { ...DEFAULTS, ...byProvider, ...cfg, events: { ...Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), ...(cfg.events ?? {}) } }
     this.provider = provider
     this.project = project
     this.now = now
@@ -422,6 +454,15 @@ export class Phone {
         out.push({ ignored: 'not the owner' })
         continue
       }
+      // E-mail: only replies on our subjects, and nothing that fails the sender checks.
+      if (m.authFailed) {
+        out.push({ ignored: 'failed DKIM/DMARC' })
+        continue
+      }
+      if (m.subject !== undefined && this.project && !m.subject.includes(`[${this.project}]`)) {
+        out.push({ ignored: 'not about this project' })
+        continue
+      }
       // Our own text coming back: the Mac also holds the owner's line (same Apple ID), so what we sent shows up as
       // received. Anything we sent, or anything in our "[project] " format, is never a reply.
       const body = String(m.text ?? '').trim()
@@ -441,7 +482,7 @@ export class Phone {
         this.muted = false
         await this.text('Alerts on again.', { budget: false })
       } else {
-        hub.send('owner', { to: r.to, kind: r.to === 'lead' ? 'answer' : 'instruction', text: `(by text message) ${r.text}` })
+        hub.send('owner', { to: r.to, kind: r.to === 'lead' ? 'answer' : 'instruction', text: `(${this.cfg.provider === 'email' ? 'by e-mail' : 'by text message'}) ${r.text}` })
         if (this.cfg.ack) await this.text(`Sent to ${r.to}.`, { budget: false })
       }
       out.push(r)
@@ -547,6 +588,8 @@ async function setup() {
   const old = readPhoneConfig() ?? {}
   console.log(`Phone texts for agent-lead. The answers are saved in ${configPath()} (only you can read it), never in a repository.
 Providers:
+  email     free. Two mailboxes: a hub mailbox (Gmail + app password) sends each alert to your own address and
+            reads your replies. One clean e-mail per alert. Needs internet on the phone.
   mac-sms   free real SMS. This Mac's Messages app sends through an iPhone that holds a SIM and forwards texts to
             this Mac (same Apple ID). Your other phone gets SMS and replies with no internet.
   imessage  free. iMessages from this Mac's Messages app to your iPhone. Messages on the Mac must be signed in with a
@@ -554,7 +597,7 @@ Providers:
   telegram  free. A Telegram bot you make with @BotFather. Any phone with Telegram. Needs internet on the phone.
   twilio    paid SMS (works with no internet on the phone). A free trial cannot send custom text: upgrade first.
   android   free SMS through a spare Android phone with its own SIM running "SMS Gateway for Android" on your Wi-Fi.`)
-  const provider = (await ask('Provider (mac-sms, imessage, telegram, twilio or android)', old.provider ?? 'mac-sms')).toLowerCase()
+  const provider = (await ask('Provider (email, mac-sms, imessage, telegram, twilio or android)', old.provider ?? 'email')).toLowerCase()
   const cfg = { enabled: true, provider, events: old.events ?? Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), maxPerHour: old.maxPerHour ?? DEFAULTS.maxPerHour }
   if (provider === 'telegram') {
     const t = old.telegram ?? {}
@@ -576,7 +619,7 @@ Providers:
     cfg.telegram = { token, chatId }
     cfg.to = ''
   } else {
-    const label = provider === 'mac-sms' ? 'The phone number that gets the texts (your other phone), with the country code' : provider === 'imessage' ? "Your iPhone's number with the country code, or its Apple ID e-mail" : 'Your phone number, with the country code (for example +15550100000)'
+    const label = provider === 'email' ? 'Your own e-mail address (where the alerts go and you reply from)' : provider === 'mac-sms' ? 'The phone number that gets the texts (your other phone), with the country code' : provider === 'imessage' ? "Your iPhone's number with the country code, or its Apple ID e-mail" : 'Your phone number, with the country code (for example +15550100000)'
     cfg.to = await ask(label, old.to ?? '')
   }
   if (provider === 'twilio') {
@@ -592,6 +635,17 @@ Providers:
       url: await ask('Gateway address shown in the app (for example http://192.168.1.20:8080)', a.url ?? ''),
       username: await ask('Local Server username', a.username ?? 'sms'),
       password: (await ask('Local Server password (press Enter to keep the saved one)', '')) || a.password || '',
+    }
+  } else if (provider === 'email') {
+    const e = old.email ?? {}
+    console.log(`The hub mailbox sends the alerts and reads your replies; it must not be your own address. For Gmail: turn on
+2-Step Verification on that account, then Google Account → Security → App passwords → create one for "agent-lead".`)
+    cfg.email = {
+      user: await ask('Hub mailbox address', e.user ?? ''),
+      pass: ((await ask('Its app password (press Enter to keep the saved one)', '')) || e.pass || '').replace(/\s+/g, ''),
+      smtpHost: await ask('SMTP server (port 465)', e.smtpHost ?? 'smtp.gmail.com'),
+      imapHost: await ask('IMAP server (port 993)', e.imapHost ?? 'imap.gmail.com'),
+      fromName: e.fromName ?? 'agent-lead',
     }
   } else if (provider === 'mac-sms') {
     console.log(`On the iPhone with the SIM that sends: Settings → Apps → Messages → Text Message Forwarding → turn this Mac on
@@ -641,6 +695,14 @@ async function main() {
     const problems = checkConfig(cfg)
     if (problems.length) throw new Error(problems.join('; '))
     await makeProvider(cfg).send('agent-lead: test text. Reply "status" to see the team once the hub runs.')
+    if (cfg.provider === 'email') {
+      try {
+        await makeProvider(cfg).poll(Date.now() - 86_400_000)
+        console.log('The hub mailbox can be read: replies will reach the lead.')
+      } catch (e) {
+        console.log(e.message)
+      }
+    }
     if (cfg.provider === 'imessage' || cfg.provider === 'mac-sms') {
       // Reading replies needs Full Disk Access: try now, so the owner learns it before the hub needs it.
       try {

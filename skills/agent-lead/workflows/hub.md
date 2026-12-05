@@ -30,6 +30,9 @@ repository; the lead never reads them aloud, logs or commits them, and never sen
 service.
 
 - **Providers.** Free, need internet on the phone (Wi-Fi or mobile data):
+  `email`: two mailboxes. A hub mailbox (Gmail with an app password, or any SMTP 465 / IMAP 993 account) sends one
+  e-mail per alert to the owner's address and reads the owner's replies from its inbox without marking them read;
+  only mail from the owner, on a "[project]" subject, that does not fail DKIM/DMARC counts (`tools/mail.mjs`).
   `imessage`: the Mac's Messages app, signed in with a second Apple ID (not the iPhone's, or the phone gets no alert),
   sends iMessages through AppleScript; replies are read from `~/Library/Messages/chat.db` with `sqlite3`. macOS asks
   once for Automation (Messages), and the app that runs the hub needs Full Disk Access to read the replies.
