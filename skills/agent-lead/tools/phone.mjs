@@ -7,6 +7,9 @@
 //             through the Messages API; replies are read by polling the same API (nothing exposed).
 //   android   a spare Android phone with its own SIM running "SMS Gateway for Android" (sms-gate.app) in Local Server
 //             mode on the same Wi-Fi. Alerts go out with POST /message; replies are read from GET /inbox.
+//   mac-sms   free SMS from the Mac's Messages app through an iPhone that holds a SIM and has Text Message Forwarding
+//             to this Mac (same Apple ID). The owner's other phone gets real SMS and replies without internet.
+//             Same code path as imessage (AppleScript out, chat.db in), with the SMS service.
 // The other two are free and need internet on the phone (Wi-Fi or mobile data):
 //   imessage  the Mac's Messages app, signed in with a second Apple ID (not the iPhone's), sends iMessages to the
 //             owner's iPhone through AppleScript; replies are read from ~/Library/Messages/chat.db with sqlite3
@@ -93,6 +96,11 @@ export function checkConfig(cfg) {
     if (!/^-?\d+$/.test(String(t.chatId ?? ''))) errors.push('telegram.chatId is missing: run setup again and send /start to your bot when it asks')
     return errors
   }
+  if (cfg.provider === 'mac-sms') {
+    if (!phoneTo) errors.push('"to" must be the phone number that gets the texts, with its country code')
+    if (process.platform !== 'darwin') errors.push('mac-sms works only on a Mac')
+    return errors
+  }
   if (cfg.provider === 'imessage') {
     if (!phoneTo && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(cfg.to ?? ''))) errors.push('"to" must be your iPhone\'s number with its country code, or its Apple ID e-mail')
     if (process.platform !== 'darwin') errors.push('imessage works only on a Mac')
@@ -108,7 +116,7 @@ export function checkConfig(cfg) {
     const a = cfg.android ?? {}
     if (!/^https?:\/\/[^/]+/.test(a.url ?? '')) errors.push('android.url must be the gateway address, for example http://192.168.1.20:8080')
     if (!a.username || !a.password) errors.push('android.username and android.password are missing (shown in the app under Local Server)')
-  } else errors.push('provider must be "twilio", "android", "imessage" or "telegram"')
+  } else errors.push('provider must be "imessage", "mac-sms", "telegram", "twilio" or "android"')
   return errors
 }
 
@@ -136,9 +144,9 @@ export function attributedText(hex) {
 }
 
 const APPLE_EPOCH_S = 978_307_200
-const SEND_IMESSAGE = `on run argv
+const sendScript = (service) => `on run argv
   tell application "Messages"
-    set theService to 1st account whose service type = iMessage
+    set theService to 1st account whose service type = ${service === 'SMS' ? 'SMS' : 'iMessage'}
     set theBuddy to participant (item 1 of argv) of theService
     send (item 2 of argv) to theBuddy
   end tell
@@ -205,16 +213,19 @@ export function makeProvider(cfg, fetchImpl = globalThis.fetch, exec = run) {
       },
     }
   }
-  if (cfg.provider === 'imessage') {
+  if (cfg.provider === 'imessage' || cfg.provider === 'mac-sms') {
+    const sms = cfg.provider === 'mac-sms'
     const db = cfg.imessage?.db ?? path.join(homedir(), 'Library', 'Messages', 'chat.db')
     return {
       async send(text) {
         try {
-          await exec('osascript', ['-e', SEND_IMESSAGE, String(cfg.to).trim(), text], { timeout: 20_000 })
+          await exec('osascript', ['-e', sendScript(sms ? 'SMS' : 'iMessage'), String(cfg.to).trim(), text], { timeout: 20_000 })
         } catch (e) {
           const msg = String(e.stderr || e.message)
           if (/-1743|not allowed|Not authorized/i.test(msg)) throw new Error('imessage: macOS did not let this app control Messages. Allow it in System Settings → Privacy & Security → Automation, then try again.')
-          throw new Error(`imessage: Messages could not send (${msg.trim().split('\n').pop()}). Is Messages signed in to iMessage on this Mac?`)
+          throw new Error(sms
+            ? `mac-sms: Messages could not send an SMS (${msg.trim().split('\n').pop()}). On the iPhone with the SIM: Settings → Apps → Messages → Text Message Forwarding → turn this Mac on (same Apple ID on both).`
+            : `imessage: Messages could not send (${msg.trim().split('\n').pop()}). Is Messages signed in to iMessage on this Mac?`)
         }
         return null
       },
@@ -520,12 +531,14 @@ async function setup() {
   const old = readPhoneConfig() ?? {}
   console.log(`Phone texts for agent-lead. The answers are saved in ${configPath()} (only you can read it), never in a repository.
 Providers:
+  mac-sms   free real SMS. This Mac's Messages app sends through an iPhone that holds a SIM and forwards texts to
+            this Mac (same Apple ID). Your other phone gets SMS and replies with no internet.
   imessage  free. iMessages from this Mac's Messages app to your iPhone. Messages on the Mac must be signed in with a
             SECOND Apple ID (not your iPhone's), or your phone gets no alert. Needs internet on the phone.
   telegram  free. A Telegram bot you make with @BotFather. Any phone with Telegram. Needs internet on the phone.
   twilio    paid SMS (works with no internet on the phone). A free trial cannot send custom text: upgrade first.
   android   free SMS through a spare Android phone with its own SIM running "SMS Gateway for Android" on your Wi-Fi.`)
-  const provider = (await ask('Provider (imessage, telegram, twilio or android)', old.provider ?? 'imessage')).toLowerCase()
+  const provider = (await ask('Provider (mac-sms, imessage, telegram, twilio or android)', old.provider ?? 'mac-sms')).toLowerCase()
   const cfg = { enabled: true, provider, events: old.events ?? Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), maxPerHour: old.maxPerHour ?? DEFAULTS.maxPerHour }
   if (provider === 'telegram') {
     const t = old.telegram ?? {}
@@ -547,7 +560,7 @@ Providers:
     cfg.telegram = { token, chatId }
     cfg.to = ''
   } else {
-    const label = provider === 'imessage' ? "Your iPhone's number with the country code, or its Apple ID e-mail" : 'Your phone number, with the country code (for example +15550100000)'
+    const label = provider === 'mac-sms' ? 'The phone number that gets the texts (your other phone), with the country code' : provider === 'imessage' ? "Your iPhone's number with the country code, or its Apple ID e-mail" : 'Your phone number, with the country code (for example +15550100000)'
     cfg.to = await ask(label, old.to ?? '')
   }
   if (provider === 'twilio') {
@@ -564,6 +577,10 @@ Providers:
       username: await ask('Local Server username', a.username ?? 'sms'),
       password: (await ask('Local Server password (press Enter to keep the saved one)', '')) || a.password || '',
     }
+  } else if (provider === 'mac-sms') {
+    console.log(`On the iPhone with the SIM that sends: Settings → Apps → Messages → Text Message Forwarding → turn this Mac on
+(that iPhone and this Mac use the same Apple ID). Two macOS permissions, asked once: Automation for Messages (a dialog
+on the first test), and Full Disk Access for the app that runs the hub, so it can read your replies.`)
   } else if (provider === 'imessage') {
     console.log(`Two macOS permissions, asked once: Automation for Messages (a dialog on the first test), and Full Disk Access
 for the app that runs the hub (System Settings → Privacy & Security → Full Disk Access), so it can read your replies.`)
@@ -608,7 +625,7 @@ async function main() {
     const problems = checkConfig(cfg)
     if (problems.length) throw new Error(problems.join('; '))
     await makeProvider(cfg).send('agent-lead: test text. Reply "status" to see the team once the hub runs.')
-    if (cfg.provider === 'imessage') {
+    if (cfg.provider === 'imessage' || cfg.provider === 'mac-sms') {
       // Reading replies needs Full Disk Access: try now, so the owner learns it before the hub needs it.
       try {
         await makeProvider(cfg).poll(Date.now() - 60_000)

@@ -221,3 +221,22 @@ test('telegram: sendMessage to the owner chat, getUpdates confirms what it read'
   await p.poll(0)
   assert.match(calls[2].url, /offset=102/)
 })
+
+test('mac-sms: the same Messages path with the SMS service', async () => {
+  const calls = []
+  const p = makeProvider({ provider: 'mac-sms', to: '+15550100000' }, undefined, async (cmd, args) => {
+    calls.push({ cmd, args })
+    return { stdout: '' }
+  })
+  await p.send('hello')
+  assert.match(calls[0].args[1], /service type = SMS/)
+  assert.deepEqual(calls[0].args.slice(2), ['+15550100000', 'hello'])
+  if (process.platform === 'darwin') assert.deepEqual(checkConfig({ provider: 'mac-sms', to: '+15550100000' }), [])
+  assert.match(checkConfig({ provider: 'mac-sms', to: 'me@icloud.com' }).join(' '), /phone number/)
+  const im = makeProvider({ provider: 'imessage', to: '+15550100000' }, undefined, async (cmd, args) => {
+    calls.push({ cmd, args })
+    return { stdout: '' }
+  })
+  await im.send('x')
+  assert.match(calls[1].args[1], /service type = iMessage/)
+})

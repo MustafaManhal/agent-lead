@@ -230,7 +230,7 @@ with the prompt that joins the hub. Then:
 
 - optional phone messages: `node <skill>/tools/phone.mjs setup` once, in your own terminal. Free: iMessage from the
   Mac's Messages app (signed in with a second Apple ID) or a Telegram bot. Plain SMS with no internet on the phone:
-  Twilio (paid) or a spare Android phone running "SMS Gateway for Android". The hub then messages you when a task or
+  the Mac through an iPhone with a SIM and Text Message Forwarding (free), Twilio (paid) or a spare Android phone running "SMS Gateway for Android". The hub then messages you when a task or
   milestone is done, a worker reports or looks stuck, and when the lead needs you; your reply reaches the lead, or a
   worker with "2: …". Off unless you set it up; keys stay in `~/.config/agent-lead/phone.json`.
 

@@ -34,7 +34,9 @@ service.
   sends iMessages through AppleScript; replies are read from `~/Library/Messages/chat.db` with `sqlite3`. macOS asks
   once for Automation (Messages), and the app that runs the hub needs Full Disk Access to read the replies.
   `telegram`: a bot the owner makes with @BotFather; `sendMessage` out, `getUpdates` in, only the owner's chat.
-  Plain SMS, no internet needed on the phone: `twilio`: a Twilio account and number (paid: a free trial sends only
+  Plain SMS, no internet needed on the phone: `mac-sms` (free): the Mac's Messages app sends real SMS through an
+  iPhone that holds a SIM and has Text Message Forwarding to this Mac (same Apple ID); the owner's other phone gets
+  the texts, replies are read from `chat.db` like `imessage`. `twilio`: a Twilio account and number (paid: a free trial sends only
   Twilio's fixed templates, so upgrade first; replies are read by polling the Twilio API, nothing exposed).
   `android`: a spare Android phone with its own SIM running "SMS Gateway for Android" (sms-gate.app) in Local Server
   mode on the same Wi-Fi (free; `POST /message` out, `GET /inbox` in).
