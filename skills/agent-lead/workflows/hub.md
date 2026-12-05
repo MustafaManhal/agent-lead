@@ -28,7 +28,7 @@ runs `node <tools>/phone.mjs setup` once (the lead offers it at setup and never 
 keys included, are saved in `~/.config/agent-lead/phone.json` (mode 600), outside every repository; the lead never
 reads them aloud, logs or commits them, and never sends the owner's number to any other service.
 
-- **Providers.** `twilio`: a Twilio account and number (paid; works with any phone; replies are read by polling the
+- **Providers.** `twilio`: a Twilio account and number (paid: a free trial sends only Twilio's fixed templates, so upgrade first; works with any phone; replies are read by polling the
   Twilio API, nothing exposed). `android`: a spare Android phone with its own SIM running "SMS Gateway for Android"
   (sms-gate.app) in Local Server mode on the same Wi-Fi (free; texts go out with `POST /message`, replies are read
   from `GET /inbox`).

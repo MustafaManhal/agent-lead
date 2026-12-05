@@ -99,7 +99,11 @@ export function makeProvider(cfg, fetchImpl = globalThis.fetch) {
     try {
       json = raw ? JSON.parse(raw) : null
     } catch {}
-    if (!res.ok) throw new Error(`${cfg.provider} answered ${res.status}${json?.message ? `: ${json.message}` : ''}`)
+    if (!res.ok) {
+      // Twilio's free trial sends only its own fixed templates (error 572006): no custom text until the account is upgraded.
+      if (json?.code === 572006) throw new Error('twilio: a trial account can only send Twilio\'s fixed templates, not your own text. Upgrade the account (add a payment method) in the Twilio Console, or use the android provider.')
+      throw new Error(`${cfg.provider} answered ${res.status}${json?.code ? ` (code ${json.code})` : ''}${json?.message ? `: ${json.message}` : ''}`)
+    }
     return { json, headers: res.headers }
   }
   if (cfg.provider === 'twilio') {
