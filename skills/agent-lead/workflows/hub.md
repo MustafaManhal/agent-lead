@@ -15,11 +15,34 @@ gets the checklist page live in the browser. It replaces most pasting in Handoff
   else holds. `land.mjs` releases a worker's locks when its branch lands.
 - **The owner's page.** `http://127.0.0.1:<port>/` is the checklist page, live. On top, a card per agent: the
   lead and every worker, online or not, working / waiting / idle / waiting for a file / reported, the task and its
-  title, the current step, the files it holds, files changed and not landed, unread messages, its CLI, and a
+  title, a progress bar (the worker's own 0 to 100, sent with `hub_status`; full once it reports), the current step, the files it holds, files changed and not landed, unread messages, its CLI, and a
   "Message" box. Below, the checklist as always; its status and worker menus apply at once through the hub (a worker
   picked for a task with an open brief gets the prompt right away; without a brief the lead is asked to write one).
   The page reloads itself when the plan or a brief changes. The cloud copy of the checklist (the published artifact)
   has the same cards as of its last publish: a page on claude.ai cannot reach a server on this computer.
+
+## Phone texts (optional)
+
+The owner can follow the team and answer the lead by plain SMS, with no internet on the phone. Off until the owner
+runs `node <tools>/phone.mjs setup` once (the lead offers it at setup and never turns it on by itself). The settings,
+keys included, are saved in `~/.config/agent-lead/phone.json` (mode 600), outside every repository; the lead never
+reads them aloud, logs or commits them, and never sends the owner's number to any other service.
+
+- **Providers.** `twilio`: a Twilio account and number (paid; works with any phone; replies are read by polling the
+  Twilio API, nothing exposed). `android`: a spare Android phone with its own SIM running "SMS Gateway for Android"
+  (sms-gate.app) in Local Server mode on the same Wi-Fi (free; texts go out with `POST /message`, replies are read
+  from `GET /inbox`).
+- **Alerts** (each can be turned off with `phone.mjs events …`): `finished` a task marked done in the plan,
+  `reports` a worker reported a task, `needsYou` any message to `owner` (the lead's questions, approvals and owner
+  tasks), `stuck` a worker on a task with no hub call for 20 min or waiting for a file for 15 min, `milestone` every
+  task of a milestone done. At most 12 texts an hour (`maxPerHour`).
+- **Replies** are read only from the owner's own number. Plain text goes to the lead as an `answer` from `owner`;
+  `2: …` or `worker-2: …` goes to that worker, `all: …` to everyone; `status` answers with each agent's task, progress
+  and state; `mute` / `unmute` pause the alerts; `help` lists this. Each reply is acknowledged ("Sent to lead.").
+- **The lead's side.** To reach the owner, `hub_send` to `owner` (kind `question` when an answer is needed): with
+  texts on, it reaches the phone. The answer comes back as a hub message from `owner`, so `agent-lead-hub wait` wakes
+  the lead for it like any report. The hub reloads the settings every minute: `phone.mjs on|off|events|setup` need no
+  restart.
 
 ## What locks do and do not do
 
@@ -99,7 +122,8 @@ Messages go both ways even after a worker's turn has ended.
 3. A `report` message means the worker finished: review as usual (SKILL.md section 2), then either `hub_assign` the
    review round (the next `-N` brief, same worker) or ship and land. `land.mjs` tells the worker it landed.
 4. Answer `question` messages with `hub_send` (kind `answer`). Tell the owner with `hub_send` to `owner` only when
-   it needs them; the owner reads the page.
+   it needs them (a question, an approval, an owner task); the owner reads the page, and with phone texts on, the
+   message also reaches their phone.
 5. The owner's changes and assignments on the page come in as `info` and `instruction` messages from `owner`. Plan marker
    changes made from the page are in the lead checkout: commit them with the next `ship` (or `done.mjs`).
 6. **Keep listening.** The workers reach the lead through the hub, but nothing wakes an idle session by itself. Before
@@ -113,7 +137,7 @@ Messages go both ways even after a worker's turn has ended.
 
 An agent shows online while its session is open (its MCP bridge pings every 30 s), even during long steps with no hub call.
 
-`hub_status` at each step, `hub_lock` before an edit and `hub_unlock` right after, `hub_inbox` between steps,
+`hub_status` at each step with `progress` (0 to 100), `hub_lock` before an edit and `hub_unlock` right after, `hub_inbox` between steps,
 `hub_report` when done, then do what its answer says: stop (the hub can wake this session) or `hub_inbox` with
 `wait_seconds` 50 again and again until the next instruction.
 

@@ -14,8 +14,9 @@ const ALIVE_MS = 90 * 1000
 export const RULES = `You are connected to the agent-lead hub: the lead (boss), the owner and every worker share it.
 - Your name is fixed by your checkout; hub_whoami shows it.
 - Keep your status true: hub_status every time what you do changes (starting the task, each step such as reading,
-  building, testing, screenshots, the report; waiting for a lock; blocked), one line with the task key. The owner
-  watches it live.
+  building, testing, screenshots, the report; waiting for a lock; blocked), one line with the task key and
+  "progress": how much of the task is done, 0 to 100 (your honest guess: reading 10, building 30 to 70, checks 80,
+  report 95). The owner watches it live as a progress bar.
 - Before you edit a file: hub_lock with its repo-relative path(s). If another agent holds it, hub_lock waits for the
   release (up to wait_seconds) and then gives it to you. Edit, then hub_unlock right away; a lock is for the seconds
   you are editing, not for the whole task.
@@ -109,10 +110,21 @@ export class Hub {
     return a
   }
 
-  setStatus(name, { doing, task, files, state } = {}) {
+  setStatus(name, { doing, task, files, state, progress } = {}) {
     const a = this.touch(name)
     if (typeof doing === 'string') a.doing = doing.slice(0, 500)
-    if (task !== undefined) a.task = task ? String(task).slice(0, 60) : null
+    if (task !== undefined) {
+      const next = task ? String(task).slice(0, 60) : null
+      // A new task starts its progress bar empty; the same task keeps the last value.
+      if (next !== a.task) a.progress = next ? 0 : null
+      a.task = next
+    }
+    if (progress !== undefined && progress !== null && progress !== '') {
+      const n = Number(progress)
+      if (!Number.isFinite(n)) throw new Error('progress must be a number from 0 to 100')
+      a.progress = Math.max(0, Math.min(100, Math.round(n)))
+    }
+    if (state === 'reported' && a.task) a.progress = 100
     if (Array.isArray(files)) a.files = files.map(normPath).filter(Boolean).slice(0, 50)
     if (state) {
       if (!['working', 'idle', 'waiting', 'blocked', 'reported'].includes(state)) throw new Error('state must be working, idle, waiting, blocked or reported')

@@ -5,8 +5,9 @@
 // Both functions must stay self-contained: no imports, nothing from outside their own body.
 //
 // Snapshot ("team-data" in the page, GET /api/team on the hub):
-//   { at, hub, agents: [{ name, role, online, state, task, taskTitle, doing, locks, changedCount, unread, lastCall,
-//     cli, port }] }
+//   { at, hub, agents: [{ name, role, online, state, task, taskTitle, doing, progress, locks, changedCount, unread,
+//     lastCall, cli, port }] }
+// progress: 0 to 100 (the worker's own estimate, sent with hub_status; 100 once it reports) or null when unknown.
 
 /** Pure functions from a team snapshot to the strip's HTML. */
 export function teamView() {
@@ -41,12 +42,17 @@ export function teamView() {
       ? `<p class="t-task"><span class="key">${esc(a.task)}</span>${a.taskTitle ? `<span class="t-title" title="${esc(a.taskTitle)}">${esc(a.taskTitle)}</span>` : ''}</p>`
       : a.doing ? '' : `<p class="t-task t-none">${a.role === 'lead' ? 'Reviews, briefs, merges' : 'No task right now'}</p>`
     const doing = a.doing ? `<p class="t-doing" title="${esc(a.doing)}">${esc(a.doing)}</p>` : ''
+    // The progress bar: only for a task with a known value. 100 reads "Done, waits for review" until the lead lands it.
+    const p = a.task && typeof a.progress === 'number' ? Math.max(0, Math.min(100, Math.round(a.progress))) : null
+    const bar = p == null
+      ? ''
+      : `<div class="t-prog${p >= 100 ? ' full' : ''}"><div class="t-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}" aria-label="${esc(a.task)} progress"><i style="width:${p}%"></i></div><span class="t-pct">${p >= 100 ? 'Done' : `${p}%`}</span></div>`
     const msg = o.live
       ? `<details class="t-msg" data-id="msg-${esc(a.name)}"><summary>Message</summary><form class="t-send" data-to="${esc(a.name)}"><label class="sr" for="m-${esc(a.name)}">Message to ${esc(a.name)}</label><textarea id="m-${esc(a.name)}" rows="3" required placeholder="${a.role === 'lead' ? 'Ask the lead…' : 'An instruction for ' + esc(a.name) + '…'}"></textarea><button type="submit">Send</button></form></details>`
       : ''
     return `<article class="t-card ${esc(st)}${a.role === 'lead' ? ' t-lead' : ''}">
 <header class="t-head"><span class="t-dot" aria-hidden="true"></span><h3 class="t-name">${esc(a.name)}</h3>${a.cli ? `<span class="t-cli">${esc(a.cli)}</span>` : ''}<span class="t-state">${esc(STATE[st] || st)}</span></header>
-${task}${doing}<div class="t-foot"><p class="t-meta">${meta.join('<span aria-hidden="true">·</span>')}</p>${msg}</div></article>`
+${task}${bar}${doing}<div class="t-foot"><p class="t-meta">${meta.join('<span aria-hidden="true">·</span>')}</p>${msg}</div></article>`
   }
 
   /** The strip: a heading that says live or "as of", then one card per agent. */

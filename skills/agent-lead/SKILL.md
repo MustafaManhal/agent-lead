@@ -217,6 +217,12 @@ assignments reach a waiting worker, what locks protect and what they cannot. Bef
 `agent-lead-hub wait` in the background: it wakes the session when a worker reports or asks (the Stop hook
 insists). On wake: `hub_inbox`, review the report or answer the question at once, start the wait again.
 
+Phone texts are optional. The first time the hub runs in a project, ask the owner once whether they want SMS alerts
+and replies (Twilio, or a spare Android phone as a gateway); if yes, they run `node <tools>/phone.mjs setup`
+themselves (it asks for their number and keys; you never see or repeat them). With texts on, everything sent to
+`owner` reaches their phone, and their SMS answers arrive as hub messages from `owner`: treat them like any owner
+message. Details in `workflows/hub.md` "Phone texts".
+
 ## 7. When the worker stops early
 
 A quota limit, a crash or a refused command can end a run. Look at the worker's checkout first:

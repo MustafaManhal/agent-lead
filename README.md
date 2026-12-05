@@ -218,8 +218,8 @@ agent-lead-hub 1            # worker-1 again, in the CLI it used last
 It starts the hub if needed, connects that CLI to it the first time, opens the worker's checkout and starts the CLI
 with the prompt that joins the hub. Then:
 
-- `http://127.0.0.1:4747/` is the checklist page, live: a card per agent on top (working, waiting, idle, its task
-  and current step), and the checklist's status and worker menus apply at once: picking a worker sends the prompt;
+- `http://127.0.0.1:4747/` is the checklist page, live: a card per agent on top (working, waiting, idle, its task,
+  a progress bar the worker keeps up to date, and its current step), and the checklist's status and worker menus apply at once: picking a worker sends the prompt;
 - the lead and the workers message each other, both ways. A worker opened this way can be woken after it ended its
   turn: the hub types a wake line into its session, and opens the CLI again if it exited. The lead's `hub_wake` also
   reaches a worker that stopped without reporting;
@@ -227,6 +227,11 @@ with the prompt that joins the hub. Then:
   its exit starts the review (the Stop hook does not let the lead go quiet without it);
 - before editing a file an agent locks it; anyone else who needs that file waits a few seconds for the release.
   Claude Code agents are also stopped by a hook if they forget.
+
+- optional phone texts: `node <skill>/tools/phone.mjs setup` once, with Twilio or a spare Android phone running
+  "SMS Gateway for Android". The hub then texts you when a task or milestone is done, a worker reports or looks
+  stuck, and when the lead needs you; you answer by plain SMS (no internet needed) and the reply reaches the lead,
+  or a worker with "2: …". Off unless you set it up; keys stay in `~/.config/agent-lead/phone.json`.
 
 Details, and what locks can and cannot prevent across checkouts: `skills/agent-lead/workflows/hub.md`.
 

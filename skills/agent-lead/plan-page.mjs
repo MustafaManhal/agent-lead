@@ -493,6 +493,12 @@ details.pdet > summary:focus-visible { outline: 2px solid var(--accent); outline
 .t-task .key { flex: none; }
 .t-title { min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .t-none { color: var(--muted); font-weight: 400; font-size: 13.5px; }
+.t-prog { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.t-bar { flex: 1; min-width: 0; height: 8px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.t-bar > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .4s ease; }
+.t-prog.full .t-bar > i { background: var(--done); }
+.t-pct { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); flex: none; }
+@media (prefers-reduced-motion: reduce) { .t-bar > i { transition: none; } }
 .t-doing { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .t-foot { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; margin-top: 2px; }
 .t-meta { margin: 0; display: flex; flex-wrap: wrap; gap: 2px 6px; font-size: 12px; color: var(--muted); min-width: 0; }

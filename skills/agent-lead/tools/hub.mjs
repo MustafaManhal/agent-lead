@@ -175,6 +175,7 @@ export const TOOLS = [
       doing: str('One line: what you are doing right now.'),
       task: str('The task key you are on (for example "M3-2"), or "" for none.'),
       files: strs('Repo-relative files you are working in.'),
+      progress: num('How much of the task is done, 0 to 100. The owner sees it as a progress bar on your card. Raise it at every step.'),
       state: { type: 'string', enum: ['working', 'idle', 'blocked', 'reported'], description: 'Defaults to working when "doing" is set.' },
     }),
   },
@@ -491,10 +492,10 @@ async function startServer(args) {
           const t = findTask(a.task)
           if (t && t.status === 'todo') moveTask('lead', t.key, 'partial')
         }
-        return ok({ saved: true, state: a2.state, task: a2.task, next: 'Call hub_status again whenever what you do changes; hub_inbox (wait_seconds 0) between steps.' })
+        return ok({ saved: true, state: a2.state, task: a2.task, progress: a2.progress ?? null, next: 'Call hub_status again whenever what you do changes; hub_inbox (wait_seconds 0) between steps.' })
       }
       case 'hub_agents':
-        return ok(agentView().map(({ name, role, online, state, task, doing, locks, changed, unread, port }) => ({ name, role, online, wakeable: hub.reach(name) != null, state, task, doing, locks, changedNotLanded: changed.slice(0, 40), changedCount: changed.length, unread, port })))
+        return ok(agentView().map(({ name, role, online, state, task, doing, progress, locks, changed, unread, port }) => ({ name, role, online, wakeable: hub.reach(name) != null, state, task, doing, progress: progress ?? null, locks, changedNotLanded: changed.slice(0, 40), changedCount: changed.length, unread, port })))
       case 'hub_send': {
         if (a.to !== 'all' && a.to !== 'lead' && a.to !== 'owner' && !hub.agents[a.to] && !registryInfo(a.to)) return fail(`no agent named ${a.to}; hub_agents lists them`)
         const m = hub.send(agent, a)
@@ -596,7 +597,7 @@ async function startServer(args) {
       page: pageVersion(),
       agents: agentView()
         .filter((a) => a.role !== 'owner')
-        .map((a) => ({ name: a.name, role: a.role, online: a.online, state: a.state, task: a.task, taskTitle: a.task ? (titles.get(a.task) ?? null) : null, doing: a.doing, locks: a.locks, changedCount: a.changed.length, unread: a.unread, lastCall: a.lastSeen ?? null, cli: a.cli ?? null, port: a.port ?? null })),
+        .map((a) => ({ name: a.name, role: a.role, online: a.online, state: a.state, task: a.task, taskTitle: a.task ? (titles.get(a.task) ?? null) : null, doing: a.doing, progress: a.progress ?? null, locks: a.locks, changedCount: a.changed.length, unread: a.unread, lastCall: a.lastSeen ?? null, cli: a.cli ?? null, port: a.port ?? null })),
     }
   }
   // The snapshot every page build embeds (lib.buildPage reads it while the hub runs): the cloud copy shows the team
@@ -815,6 +816,15 @@ async function startServer(args) {
     hub.reap()
     hub.checkOnline()
   }, 15_000).unref()
+  // Optional texts to the owner's phone (tools/phone.mjs): off unless the owner ran `phone.mjs setup`.
+  const { attachPhone } = await import('./phone.mjs')
+  const projectName = path.basename(path.basename(common) === '.git' ? path.dirname(common) : root)
+  attachPhone({
+    hub,
+    project: projectName,
+    computeBoard: () => computeBoard(),
+    agentView: () => teamSnapshot().agents.map((a) => ({ ...a, since: hub.agents[a.name]?.since ?? null, lastSeen: hub.agents[a.name]?.lastSeen ?? null })),
+  })
   const stop = () => {
     try {
       if (readJson(runtimeFile(common))?.pid === process.pid) writeFileSync(runtimeFile(common), JSON.stringify({ stopped: true, root }))

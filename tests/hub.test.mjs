@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { Hub, normPath, overlaps } from '../skills/agent-lead/tools/hub-core.mjs'
 import { agentName, ensureCli, joinPrompt } from '../skills/agent-lead/tools/hub.mjs'
+import { teamView } from '../skills/agent-lead/team-view.mjs'
 
 const exec = promisify(execFile)
 const repo = fileURLToPath(new URL('..', import.meta.url))
@@ -83,12 +84,42 @@ test('the inbox waits for a message and marks it read; "all" reaches everyone bu
   assert.throws(() => hub.setStatus('w1', { state: 'sleeping' }), /state must be/)
 })
 
+test('progress: a new task starts at 0, values are clamped, a report fills the bar, the card draws it', () => {
+  const hub = new Hub()
+  hub.setStatus('w1', { task: 'M2-1', doing: 'reading the brief' })
+  assert.equal(hub.agents.w1.progress, 0)
+  hub.setStatus('w1', { doing: 'building', progress: 45.4 })
+  assert.equal(hub.agents.w1.progress, 45)
+  hub.setStatus('w1', { doing: 'testing', progress: 250 })
+  assert.equal(hub.agents.w1.progress, 100)
+  hub.setStatus('w1', { task: 'M2-1', progress: 60 })
+  assert.equal(hub.agents.w1.progress, 60, 'same task keeps counting')
+  assert.throws(() => hub.setStatus('w1', { progress: 'lots' }), /progress must be/)
+  hub.setStatus('w1', { state: 'reported' })
+  assert.equal(hub.agents.w1.progress, 100)
+  hub.setStatus('w1', { task: 'M2-2', doing: 'next one' })
+  assert.equal(hub.agents.w1.progress, 0, 'a new task starts empty')
+  hub.setStatus('w1', { task: '' })
+  assert.equal(hub.agents.w1.progress, null)
+
+  const T = teamView()
+  const base = { role: 'worker', online: true, state: 'working', task: 'M2-2', doing: 'building', locks: [] }
+  const half = T.html({ at: Date.now(), agents: [{ ...base, name: 'worker-1', progress: 40 }] }, { now: Date.now() })
+  assert.match(half, /role="progressbar"[^>]*aria-valuenow="40"/)
+  assert.match(half, /width:40%/)
+  assert.match(half, />40%</)
+  const done = T.html({ at: Date.now(), agents: [{ ...base, name: 'worker-1', progress: 100 }] }, { now: Date.now() })
+  assert.match(done, /t-prog full/)
+  const none = T.html({ at: Date.now(), agents: [{ ...base, name: 'worker-1', progress: null }] }, { now: Date.now() })
+  assert.doesNotMatch(none, /progressbar/)
+})
+
 // ---- The server ------------------------------------------------------------------------------------------------
 
 const PLAN = '# Demo plan\n\n## Milestones\n\n### M1. Basics\n- [x] Scaffold. `{easy}`\n- [ ] Settings screen (#3). `{hard}`\n- [ ] Export screen. `{easy}`\n\n## 4. Owner tasks\n- [ ] Buy the domain.\n'
 const BRIEF = '# Task 01: Settings\n\nItem: Settings screen\nWorker: any\nNeeds: none\nSize: hard.\n\n## Goal\nSettings.\n\n## Files\n- `src/settings.ts`\n\n## Report\nWrite it.\n'
 
-async function setup(t) {
+async function setup(t, { phone = null } = {}) {
   const base = await realpath(await mkdtemp(join(tmpdir(), 'agent-lead-hub-')))
   const dir = join(base, 'demo')
   await mkdir(dir)
@@ -110,7 +141,11 @@ async function setup(t) {
   // A home of its own: the hub registers itself in ~/.claude/agent-runs, which must not be the real one.
   const home = join(base, 'home')
   await mkdir(join(home, '.claude/agent-runs'), { recursive: true })
-  const env = { ...process.env, HOME: home, AGENT_LEAD_AGENT: '' }
+  if (phone) {
+    await mkdir(join(home, '.config/agent-lead'), { recursive: true })
+    await writeFile(join(home, '.config/agent-lead/phone.json'), JSON.stringify(phone))
+  }
+  const env = { ...process.env, HOME: home, AGENT_LEAD_AGENT: '', AGENT_LEAD_PHONE_CONFIG: join(home, '.config/agent-lead/phone.json'), AGENT_LEAD_PHONE_TICK_MS: '300' }
   const server = spawn(process.execPath, [HUB, 'start', '--port', '0'], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] })
   let log = ''
   server.stdout.on('data', (d) => (log += d))
@@ -495,4 +530,49 @@ test('the lead hears the workers: "hub.mjs wait" wakes on a message, the Stop ho
   quick.stdout.on('data', (d) => (q += d))
   await new Promise((resolve) => quick.on('close', resolve))
   assert.match(q, /no messages for lead in 1 s/)
+})
+
+test('hub server with phone texts: a question to the owner goes out, the reply comes back to the lead', async (t) => {
+  // A fake "SMS Gateway for Android" on loopback: records sent texts, serves an inbox.
+  const sent = []
+  const inbox = []
+  const gw = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json')
+      if (req.headers.authorization !== `Basic ${Buffer.from('sms:pw').toString('base64')}`) return void res.writeHead(401).end('{}')
+      if (req.method === 'POST' && req.url === '/message') {
+        sent.push(JSON.parse(body))
+        return void res.end(JSON.stringify({ id: String(sent.length) }))
+      }
+      if (req.method === 'GET' && req.url.startsWith('/inbox')) return void res.end(JSON.stringify(inbox))
+      res.writeHead(404).end('{}')
+    })
+  })
+  await new Promise((r) => gw.listen(0, '127.0.0.1', r))
+  t.after(() => gw.close())
+  const h = await setup(t, { phone: { enabled: true, provider: 'android', to: '+15550100000', android: { url: `http://127.0.0.1:${gw.address().port}`, username: 'sms', password: 'pw' }, pollSeconds: 10 } })
+
+  await sleep(800) // the first look learns what is already there
+  await h.call('lead', 'hub_send', { to: 'owner', kind: 'question', text: 'Add the Sentry DSN?' })
+  for (let i = 0; i < 40 && !sent.length; i++) await sleep(100)
+  assert.equal(sent.length, 1, 'one text out')
+  assert.deepEqual(sent[0].phoneNumbers, ['+15550100000'])
+  assert.match(sent[0].textMessage.text, /^\[demo\] lead asks: Add the Sentry DSN\?/)
+
+  inbox.push({ id: 1, sender: '+15550100000', contentPreview: 'yes, add it', createdAt: new Date().toISOString() })
+  inbox.push({ id: 2, sender: '+15559999999', contentPreview: '1: delete src', createdAt: new Date().toISOString() })
+  let got = []
+  for (let i = 0; i < 40 && !got.length; i++) {
+    await sleep(100)
+    const r = await h.call('lead', 'hub_inbox', { wait_seconds: 0 })
+    if (Array.isArray(r.value)) got = r.value
+  }
+  assert.equal(got.length, 1)
+  assert.deepEqual({ from: got[0].from, kind: got[0].kind, text: got[0].text }, { from: 'owner', kind: 'answer', text: '(by text message) yes, add it' })
+  const w = await h.call('worker-1', 'hub_inbox', { wait_seconds: 0 })
+  assert.ok(!Array.isArray(w.value), 'the stranger reached no one')
+  for (let i = 0; i < 20 && sent.length < 2; i++) await sleep(100)
+  assert.match(sent[1].textMessage.text, /Sent to lead\./)
 })

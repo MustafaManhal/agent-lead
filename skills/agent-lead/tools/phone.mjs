@@ -1,0 +1,468 @@
+#!/usr/bin/env node
+// Optional phone alerts and replies over plain SMS, so the owner can follow the team and answer the lead with no
+// internet on the phone. Off until the owner runs `phone.mjs setup`; nothing here runs without that file.
+//
+// Two providers, the owner picks one:
+//   twilio   a Twilio account and number. Alerts go out through the Messages API; the owner's replies are read by
+//            polling the same API (no public webhook, nothing to expose).
+//   android  a spare Android phone with its own SIM running "SMS Gateway for Android" (sms-gate.app) in Local Server
+//            mode on the same Wi-Fi. Alerts go out with POST /message; replies are read from GET /inbox.
+//
+// The settings, with the keys, live in ~/.config/agent-lead/phone.json (mode 600), outside every repository, so they
+// are never committed. AGENT_LEAD_PHONE_CONFIG points somewhere else (tests).
+//
+// The hub (hub.mjs) loads it when it starts and every minute after that, and then:
+//   - texts the owner when a task is done in the plan, a worker reports, a whole milestone is done, a worker looks
+//     stuck (no hub call for a while, or waiting for a file too long), and when anyone messages "owner" (the lead
+//     asking a question). Each kind can be turned off; at most maxPerHour texts go out in an hour.
+//   - reads the owner's replies (only from the owner's own number) and puts them in the hub: plain text goes to the
+//     lead; "worker-2: …", "2: …" or "all: …" goes to that agent; "status" answers with the team; "mute" and
+//     "unmute" pause the alerts; "help" lists this.
+//
+//   node <tools>/phone.mjs setup           ask for the provider, the numbers and the keys; write the file
+//   node <tools>/phone.mjs test            send one test text
+//   node <tools>/phone.mjs status          the settings, keys and numbers masked
+//   node <tools>/phone.mjs on | off        turn the texts on or off without losing the settings
+//   node <tools>/phone.mjs events finished,reports,needsYou,stuck,milestone   which alerts to send
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import path from 'node:path'
+import { createInterface } from 'node:readline/promises'
+import { fileURLToPath } from 'node:url'
+
+export const EVENTS = {
+  finished: 'a task is marked done in the plan',
+  reports: 'a worker reports a task (it waits for review)',
+  needsYou: 'the lead (or anyone) messages you: a question, an approval, an owner task',
+  stuck: 'a worker is quiet too long or waits for a file too long',
+  milestone: 'every task of a milestone is done',
+}
+const DEFAULTS = { maxPerHour: 12, pollSeconds: 30, quietMinutes: 20, blockedMinutes: 15, ack: true }
+const SMS_MAX = 600
+
+export function configPath() {
+  return process.env.AGENT_LEAD_PHONE_CONFIG || path.join(homedir(), '.config', 'agent-lead', 'phone.json')
+}
+
+export function readPhoneConfig(file = configPath()) {
+  if (!existsSync(file)) return null
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+export function writePhoneConfig(cfg, file = configPath()) {
+  mkdirSync(path.dirname(file), { recursive: true })
+  writeFileSync(file, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 })
+  chmodSync(file, 0o600)
+}
+
+/** Only the digits, international form: "+1 (555) 010-0000" and "001 555 010 0000" are the same number. */
+export function digits(n) {
+  return String(n ?? '').replace(/\D/g, '').replace(/^00/, '')
+}
+
+/** "+15550100000" → "+•••••••000" for logs and the status line. */
+export function mask(n) {
+  const d = digits(n)
+  return d ? `+${'•'.repeat(Math.max(0, d.length - 3))}${d.slice(-3)}` : '(none)'
+}
+
+/** Problems that stop the texts, as sentences; empty when the settings can send. */
+export function checkConfig(cfg) {
+  const errors = []
+  if (!cfg) return ['no settings: run phone.mjs setup']
+  if (digits(cfg.to).length < 8) errors.push('"to" must be your phone number with its country code, for example +15550100000')
+  if (cfg.provider === 'twilio') {
+    const t = cfg.twilio ?? {}
+    if (!/^AC[0-9a-f]{32}$/i.test(t.accountSid ?? '')) errors.push('twilio.accountSid must look like AC followed by 32 hex characters')
+    if (!t.authToken) errors.push('twilio.authToken is missing')
+    if (digits(t.from).length < 8) errors.push('twilio.from must be your Twilio number with its country code')
+  } else if (cfg.provider === 'android') {
+    const a = cfg.android ?? {}
+    if (!/^https?:\/\/[^/]+/.test(a.url ?? '')) errors.push('android.url must be the gateway address, for example http://192.168.1.20:8080')
+    if (!a.username || !a.password) errors.push('android.username and android.password are missing (shown in the app under Local Server)')
+  } else errors.push('provider must be "twilio" or "android"')
+  return errors
+}
+
+const basic = (user, pass) => `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`
+
+/** The provider behind one interface: send(text) and poll(sinceMs) → [{ id, from, text, at }]. */
+export function makeProvider(cfg, fetchImpl = globalThis.fetch) {
+  const req = async (url, init) => {
+    const res = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(15_000) })
+    const raw = await res.text()
+    let json = null
+    try {
+      json = raw ? JSON.parse(raw) : null
+    } catch {}
+    if (!res.ok) throw new Error(`${cfg.provider} answered ${res.status}${json?.message ? `: ${json.message}` : ''}`)
+    return { json, headers: res.headers }
+  }
+  if (cfg.provider === 'twilio') {
+    const t = cfg.twilio
+    const base = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(t.accountSid)}`
+    const auth = basic(t.accountSid, t.authToken)
+    return {
+      async send(text) {
+        const body = new URLSearchParams({ To: `+${digits(cfg.to)}`, From: `+${digits(t.from)}`, Body: text })
+        const { json } = await req(`${base}/Messages.json`, { method: 'POST', headers: { authorization: auth, 'content-type': 'application/x-www-form-urlencoded' }, body })
+        return json?.sid ?? null
+      },
+      async poll(sinceMs) {
+        // DateSent>= takes a day; the exact time filter is ours.
+        const day = new Date(sinceMs).toISOString().slice(0, 10)
+        const q = new URLSearchParams({ To: `+${digits(t.from)}`, 'DateSent>': day, PageSize: '50' })
+        const { json } = await req(`${base}/Messages.json?${q}`, { headers: { authorization: auth } })
+        return (json?.messages ?? [])
+          .filter((m) => String(m.direction ?? '').startsWith('inbound'))
+          .map((m) => ({ id: m.sid, from: m.from, text: m.body ?? '', at: Date.parse(m.date_sent ?? m.date_created ?? '') || 0 }))
+      },
+    }
+  }
+  const a = cfg.android
+  const base = a.url.replace(/\/+$/, '')
+  const auth = basic(a.username, a.password)
+  return {
+    async send(text) {
+      const { json } = await req(`${base}/message`, { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body: JSON.stringify({ textMessage: { text }, phoneNumbers: [`+${digits(cfg.to)}`] }) })
+      return json?.id ?? null
+    },
+    async poll(sinceMs) {
+      const q = new URLSearchParams({ type: 'SMS', limit: '50', from: new Date(sinceMs).toISOString() })
+      const { json } = await req(`${base}/inbox?${q}`, { headers: { authorization: auth } })
+      const list = Array.isArray(json) ? json : (json?.messages ?? [])
+      return list.map((m) => ({ id: String(m.id), from: m.sender ?? m.phoneNumber ?? '', text: m.text ?? m.message ?? m.contentPreview ?? '', at: Date.parse(m.createdAt ?? m.receivedAt ?? '') || 0 }))
+    },
+  }
+}
+
+/** What an SMS from the owner asks for. `agents` are the hub's names, to accept "worker-2:" and "2:". */
+export function parseReply(raw, agents = []) {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  const word = text.toLowerCase().replace(/[.!?\s]+$/, '')
+  if (word === 'status' || word === '?' || word === 's') return { command: 'status' }
+  if (word === 'mute' || word === 'pause') return { command: 'mute' }
+  if (word === 'unmute' || word === 'resume') return { command: 'unmute' }
+  if (word === 'help' || word === 'h') return { command: 'help' }
+  const m = /^(lead|all|(?:worker[-\s]?|w)?\d{1,2})\s*[:,>-]\s*([\s\S]+)$/i.exec(text)
+  if (m) {
+    const who = m[1].toLowerCase()
+    const to = who === 'lead' || who === 'all' ? who : `worker-${who.replace(/\D/g, '')}`
+    if (to === 'lead' || to === 'all' || agents.includes(to)) return { to, text: m[2].trim() }
+  }
+  return { to: 'lead', text }
+}
+
+/** The team in one text, for "status". */
+export function teamLine(agents, project) {
+  const rows = agents
+    .filter((a) => a.role !== 'owner')
+    .map((a) => {
+      const st = a.online ? a.state || 'idle' : 'offline'
+      const p = typeof a.progress === 'number' && a.task ? ` ${a.progress}%` : ''
+      return `${a.name}: ${a.task ? `${a.task}${p} ` : ''}${st}`
+    })
+  return `${project ? `[${project}] ` : ''}${rows.join('; ') || 'no agents'}`
+}
+
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+
+/**
+ * The hub's side: decides what to text and turns replies into hub messages. Pure apart from the provider and the
+ * clock, so tests drive it with a fake provider.
+ */
+export class Phone {
+  constructor({ cfg, provider, project = '', now = () => Date.now(), log = () => {} }) {
+    this.cfg = { ...DEFAULTS, ...cfg, events: { ...Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), ...(cfg.events ?? {}) } }
+    this.provider = provider
+    this.project = project
+    this.now = now
+    this.log = log
+    this.sentAt = []
+    this.alerted = new Set()
+    this.seen = new Set()
+    this.since = now() - 60_000
+    this.board = null
+    this.lastSeq = null
+    this.muted = Boolean(cfg.muted)
+  }
+
+  allowed(event) {
+    return this.cfg.enabled !== false && !this.muted && this.cfg.events[event] !== false
+  }
+
+  /** Texts the owner when this kind of alert is on and the hour's budget allows it. Returns whether it went out. */
+  async notify(event, text) {
+    if (!this.allowed(event)) return false
+    return this.text(text)
+  }
+
+  async text(text, { budget = true } = {}) {
+    const t = this.now()
+    this.sentAt = this.sentAt.filter((x) => t - x < 3_600_000)
+    if (budget && this.sentAt.length >= this.cfg.maxPerHour) {
+      this.log(`phone: hour budget (${this.cfg.maxPerHour}) used, not sent: ${clip(text, 60)}`)
+      return false
+    }
+    this.sentAt.push(t)
+    try {
+      await this.provider.send(clip(`${this.project ? `[${this.project}] ` : ''}${text}`, SMS_MAX))
+      return true
+    } catch (e) {
+      this.log(`phone: send failed: ${e.message}`)
+      return false
+    }
+  }
+
+  /** Board snapshots ({ tasks: [{ key, title, status, milestone }], milestones: [{ tag, title }] }): new done tasks and milestones. */
+  async observeBoard(board) {
+    if (!board?.tasks) return
+    const done = new Set(board.tasks.filter((t) => t.status === 'done').map((t) => t.key))
+    const mDone = new Set((board.milestones ?? []).filter((m) => {
+      const ts = board.tasks.filter((t) => t.milestone === m.tag)
+      return ts.length > 0 && ts.every((t) => t.status === 'done')
+    }).map((m) => m.tag))
+    const before = this.board
+    this.board = { done, mDone }
+    if (!before) return // the first look only learns what is already done
+    for (const t of board.tasks) if (done.has(t.key) && !before.done.has(t.key)) await this.notify('finished', `Done: ${t.key} ${clip(t.title ?? '', 90)}`)
+    for (const m of board.milestones ?? []) {
+      if (!mDone.has(m.tag) || before.mDone.has(m.tag)) continue
+      const n = board.tasks.filter((t) => t.milestone === m.tag).length
+      const next = board.tasks.find((t) => t.status !== 'done')
+      await this.notify('milestone', `Milestone ${m.tag} ${clip(m.title ?? '', 60)} is done (${n} tasks).${next ? ` Next: ${next.key}.` : ' Every task in the plan is done.'}`)
+    }
+  }
+
+  /** New hub messages: questions to the owner, and worker reports. */
+  async observeMessages(messages) {
+    const last = messages.length ? messages[messages.length - 1].id : 0
+    if (this.lastSeq == null) return void (this.lastSeq = last)
+    const fresh = messages.filter((m) => m.id > this.lastSeq)
+    this.lastSeq = Math.max(this.lastSeq, last)
+    for (const m of fresh) {
+      if (m.to === 'owner' && m.from !== 'owner') await this.notify('needsYou', `${m.from}${m.kind === 'question' ? ' asks' : ''}: ${clip(m.text, 400)}${m.kind === 'question' ? ' (reply to this text)' : ''}`)
+      else if (m.kind === 'report' && m.to === 'lead') await this.notify('reports', `${m.from} finished ${m.task ?? 'a task'}, waits for review: ${clip(m.text, 200)}`)
+    }
+  }
+
+  /** Workers that look stuck: quiet too long while on a task, or waiting for a file too long. One text per spell. */
+  async observeAgents(agents) {
+    const t = this.now()
+    for (const a of agents) {
+      if (a.role !== 'worker' || !a.task) continue
+      const quietKey = `${a.name}:${a.task}:quiet`
+      const lastCall = a.lastSeen ?? a.lastCall ?? null
+      const quiet = (a.state === 'working' || a.state === 'blocked') && lastCall != null && t - lastCall >= this.cfg.quietMinutes * 60_000
+      if (quiet && !this.alerted.has(quietKey)) {
+        this.alerted.add(quietKey)
+        await this.notify('stuck', `${a.name} is quiet on ${a.task}: no hub call for ${Math.round((t - lastCall) / 60_000)} min. It may be out of quota or stopped; check its window.`)
+      } else if (!quiet) this.alerted.delete(quietKey)
+      const blockedKey = `${a.name}:${a.task}:blocked`
+      const blocked = a.state === 'blocked' && a.since != null && t - a.since >= this.cfg.blockedMinutes * 60_000
+      if (blocked && !this.alerted.has(blockedKey)) {
+        this.alerted.add(blockedKey)
+        await this.notify('stuck', `${a.name} has waited ${Math.round((t - a.since) / 60_000)} min on ${a.task}: ${clip(a.doing ?? 'blocked', 160)}`)
+      } else if (!blocked) this.alerted.delete(blockedKey)
+    }
+  }
+
+  /**
+   * Reads new texts from the owner's number and acts on them. `hub` gives { agents(): [...], send(from, msg) }.
+   * Returns what was done, for logs and tests.
+   */
+  async pollReplies(hub) {
+    const list = await this.provider.poll(this.since)
+    const owner = digits(this.cfg.to)
+    const out = []
+    for (const m of list.sort((x, y) => x.at - y.at)) {
+      if (this.seen.has(m.id)) continue
+      this.seen.add(m.id)
+      if (m.at && m.at < this.since) continue
+      if (digits(m.from) !== owner) {
+        out.push({ ignored: 'not the owner' })
+        continue
+      }
+      const agents = hub.agents()
+      const r = parseReply(m.text, agents.map((a) => a.name))
+      if (!r) continue
+      if (r.command === 'status') await this.text(teamLine(agents, ''), { budget: false })
+      else if (r.command === 'help') await this.text('Reply with plain text to answer the lead. "2: text" or "worker-2: text" to a worker, "all: text" to everyone. "status" for the team, "mute" or "unmute" for the alerts.', { budget: false })
+      else if (r.command === 'mute') {
+        this.muted = true
+        await this.text('Alerts paused. Text "unmute" to turn them back on.', { budget: false })
+      } else if (r.command === 'unmute') {
+        this.muted = false
+        await this.text('Alerts on again.', { budget: false })
+      } else {
+        hub.send('owner', { to: r.to, kind: r.to === 'lead' ? 'answer' : 'instruction', text: `(by text message) ${r.text}` })
+        if (this.cfg.ack) await this.text(`Sent to ${r.to}.`, { budget: false })
+      }
+      out.push(r)
+    }
+    // Keep the seen set small; the time filter covers what falls out of it.
+    if (this.seen.size > 500) this.seen = new Set([...this.seen].slice(-200))
+    const newest = list.reduce((x, m) => Math.max(x, m.at || 0), 0)
+    if (newest) this.since = Math.max(this.since, newest - 120_000)
+    return out
+  }
+}
+
+/**
+ * Wires a Phone into a running hub: reloads the settings every minute (so `phone.mjs on|off|setup` needs no restart),
+ * watches the board, the messages and the agents, and polls for replies. Returns a stop function. Never throws.
+ */
+export function attachPhone({ hub, project, computeBoard, agentView, log = console.log, file = configPath(), fetchImpl }) {
+  let phone = null
+  let sig = ''
+  let busy = false
+  const load = () => {
+    try {
+      const s = existsSync(file) ? String(statSync(file).mtimeMs) : ''
+      if (s === sig) return
+      sig = s
+      const cfg = readPhoneConfig(file)
+      const problems = cfg && cfg.enabled !== false ? checkConfig(cfg) : []
+      if (!cfg || cfg.enabled === false || problems.length) {
+        if (phone) log('phone: texts off')
+        if (problems.length) log(`phone: settings not usable: ${problems.join('; ')}`)
+        phone = null
+        return
+      }
+      const keep = phone
+      phone = new Phone({ cfg, provider: makeProvider(cfg, fetchImpl), project, log })
+      if (keep) Object.assign(phone, { board: keep.board, lastSeq: keep.lastSeq, seen: keep.seen, since: keep.since, alerted: keep.alerted, sentAt: keep.sentAt })
+      log(`phone: texts on (${cfg.provider}, to ${mask(cfg.to)})`)
+    } catch (e) {
+      log(`phone: ${e.message}`)
+    }
+  }
+  const tick = async (withReplies) => {
+    if (busy) return
+    load()
+    if (!phone) return
+    busy = true
+    try {
+      await phone.observeMessages(hub.messages)
+      await phone.observeBoard(computeBoard())
+      await phone.observeAgents(agentView())
+      if (withReplies) await phone.pollReplies({ agents: agentView, send: (from, m) => hub.send(from, m) })
+    } catch (e) {
+      log(`phone: ${e.message}`)
+    }
+    busy = false
+  }
+  load()
+  let n = 0
+  let soon = null
+  const onChange = () => {
+    clearTimeout(soon)
+    soon = setTimeout(() => tick(false), 1000)
+  }
+  hub.listeners.add(onChange)
+  // One tick every 10 s (AGENT_LEAD_PHONE_TICK_MS in tests); replies are read every pollSeconds.
+  const tickMs = Number(process.env.AGENT_LEAD_PHONE_TICK_MS) || 10_000
+  const timer = setInterval(() => {
+    n++
+    const every = Math.max(10, Number(phone?.cfg.pollSeconds) || DEFAULTS.pollSeconds) * 1000
+    tick(n % Math.max(1, Math.round(every / tickMs)) === 0 || tickMs < 10_000)
+  }, tickMs)
+  timer.unref?.()
+  return {
+    get phone() {
+      return phone
+    },
+    tick,
+    stop() {
+      clearInterval(timer)
+      clearTimeout(soon)
+      hub.listeners.delete(onChange)
+    },
+  }
+}
+
+// ---- The command line -----------------------------------------------------------------------------------------
+
+async function setup() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  const ask = async (q, def = '') => (await rl.question(`${q}${def ? ` [${def}]` : ''}: `)).trim() || def
+  const old = readPhoneConfig() ?? {}
+  console.log(`Phone texts for agent-lead. The answers are saved in ${configPath()} (only you can read it), never in a repository.
+Providers:
+  twilio   a Twilio account and number (paid, works with any phone)
+  android  a spare Android phone with a SIM running "SMS Gateway for Android" in Local Server mode on your Wi-Fi (free)`)
+  const provider = (await ask('Provider (twilio or android)', old.provider ?? 'twilio')).toLowerCase()
+  const to = await ask('Your phone number, with the country code (for example +15550100000)', old.to ?? '')
+  const cfg = { enabled: true, provider, to, events: old.events ?? Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), maxPerHour: old.maxPerHour ?? DEFAULTS.maxPerHour }
+  if (provider === 'twilio') {
+    const t = old.twilio ?? {}
+    cfg.twilio = {
+      accountSid: await ask('Twilio Account SID (starts with AC)', t.accountSid ?? ''),
+      authToken: (await ask('Twilio Auth Token (press Enter to keep the saved one)', '')) || t.authToken || '',
+      from: await ask('Your Twilio phone number (the one that sends)', t.from ?? ''),
+    }
+  } else {
+    const a = old.android ?? {}
+    cfg.android = {
+      url: await ask('Gateway address shown in the app (for example http://192.168.1.20:8080)', a.url ?? ''),
+      username: await ask('Local Server username', a.username ?? 'sms'),
+      password: (await ask('Local Server password (press Enter to keep the saved one)', '')) || a.password || '',
+    }
+  }
+  rl.close()
+  const problems = checkConfig(cfg)
+  writePhoneConfig(cfg)
+  if (problems.length) {
+    console.log(`Saved, but not usable yet:\n- ${problems.join('\n- ')}`)
+    process.exitCode = 1
+    return
+  }
+  console.log(`Saved. Texts go to ${mask(cfg.to)}. Send a test: node ${fileURLToPath(import.meta.url)} test`)
+}
+
+async function main() {
+  const [cmd, arg] = process.argv.slice(2)
+  const cfg = readPhoneConfig()
+  if (cmd === 'setup') return setup()
+  if (cmd === 'status' || !cmd) {
+    if (!cfg) return console.log(`Phone texts: not set up (optional). Run: node ${fileURLToPath(import.meta.url)} setup`)
+    const problems = checkConfig(cfg)
+    console.log(`Phone texts: ${cfg.enabled === false ? 'off' : problems.length ? 'not usable' : 'on'}; provider ${cfg.provider}; to ${mask(cfg.to)}`)
+    const ev = { ...Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), ...(cfg.events ?? {}) }
+    for (const [k, d] of Object.entries(EVENTS)) console.log(`  ${ev[k] ? 'on ' : 'off'}  ${k.padEnd(10)} ${d}`)
+    for (const p of problems) console.log(`  problem: ${p}`)
+    return
+  }
+  if (!cfg) throw new Error('not set up: run phone.mjs setup first')
+  if (cmd === 'on' || cmd === 'off') {
+    writePhoneConfig({ ...cfg, enabled: cmd === 'on' })
+    return console.log(`Phone texts ${cmd}. The running hub picks it up within a minute.`)
+  }
+  if (cmd === 'events') {
+    const want = new Set(String(arg ?? '').split(',').map((s) => s.trim()).filter(Boolean))
+    const unknown = [...want].filter((k) => !(k in EVENTS))
+    if (unknown.length) throw new Error(`unknown alert(s): ${unknown.join(', ')}; choose from ${Object.keys(EVENTS).join(', ')}`)
+    writePhoneConfig({ ...cfg, events: Object.fromEntries(Object.keys(EVENTS).map((k) => [k, want.has(k)])) })
+    return console.log(`Alerts: ${[...want].join(', ') || 'none'}`)
+  }
+  if (cmd === 'test') {
+    const problems = checkConfig(cfg)
+    if (problems.length) throw new Error(problems.join('; '))
+    await makeProvider(cfg).send('agent-lead: test text. Reply "status" to see the team once the hub runs.')
+    return console.log(`Sent a test text to ${mask(cfg.to)}.`)
+  }
+  console.error('usage: phone.mjs setup | test | status | on | off | events finished,reports,needsYou,stuck,milestone')
+  process.exit(2)
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((e) => {
+    console.error(String(e.message ?? e))
+    process.exit(1)
+  })
+}
