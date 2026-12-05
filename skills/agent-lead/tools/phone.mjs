@@ -459,7 +459,7 @@ export class Phone {
         out.push({ ignored: 'failed DKIM/DMARC' })
         continue
       }
-      if (m.subject !== undefined && this.project && !m.subject.includes(`[${this.project}]`)) {
+      if (m.subject !== undefined && this.project && !m.subject.includes(`[${this.project}]`) && !m.subject.includes('[agent-lead]')) {
         out.push({ ignored: 'not about this project' })
         continue
       }
@@ -694,7 +694,7 @@ async function main() {
   if (cmd === 'test') {
     const problems = checkConfig(cfg)
     if (problems.length) throw new Error(problems.join('; '))
-    await makeProvider(cfg).send('agent-lead: test text. Reply "status" to see the team once the hub runs.')
+    await makeProvider(cfg).send('[agent-lead] Test message. Reply "status" to see the team (the hub must be running).')
     if (cfg.provider === 'email') {
       try {
         await makeProvider(cfg).poll(Date.now() - 86_400_000)
