@@ -389,6 +389,12 @@ export function attachPhone({ hub, project, computeBoard, agentView, log = conso
 // ---- The command line -----------------------------------------------------------------------------------------
 
 async function setup() {
+  // It asks for keys: only in a real terminal, never through an agent's shell (that would put them in its transcript).
+  if (!process.stdin.isTTY) {
+    console.error(`phone.mjs setup asks questions, so it needs a real terminal. Open Terminal (not the agent's "!" prompt) and run:\n  node ${fileURLToPath(import.meta.url)} setup`)
+    process.exitCode = 1
+    return
+  }
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   const ask = async (q, def = '') => (await rl.question(`${q}${def ? ` [${def}]` : ''}: `)).trim() || def
   const old = readPhoneConfig() ?? {}
