@@ -240,3 +240,23 @@ test('mac-sms: the same Messages path with the SMS service', async () => {
   await im.send('x')
   assert.match(calls[1].args[1], /service type = iMessage/)
 })
+
+test('replies: our own texts coming back are never replies, and no loop outruns the hard cap', async () => {
+  const { phone, sent, inbox, clock } = make()
+  const hubSent = []
+  const hub = { agents: () => [{ name: 'lead', role: 'lead', online: true, state: 'working' }], send: (from, m) => hubSent.push({ from, ...m }) }
+  await phone.notify('stuck', 'worker-3 is quiet')
+  // The Mac sees the owner's line too: the alert comes back as if the owner sent it.
+  inbox.push({ id: 'e1', from: '+15550100000', text: sent[0], at: clock.t })
+  inbox.push({ id: 'e2', from: '+15550100000', text: '[demo] Sent to lead.', at: clock.t })
+  inbox.push({ id: 'r1', from: '+15550100000', text: 'ok', at: clock.t + 1 })
+  const done = await phone.pollReplies(hub)
+  assert.equal(done.filter((r) => r.ignored === 'our own text').length, 2)
+  assert.deepEqual(hubSent.map((m) => m.text), ['(by text message) ok'])
+  assert.deepEqual(sent, ['[demo] worker-3 is quiet', '[demo] Sent to lead.'])
+  // Even with every guard gone, at most 30 texts an hour leave.
+  const loop = make({ ack: true })
+  let n = 0
+  for (let i = 0; i < 50; i++) if (await loop.phone.text(`x${i}`, { budget: false })) n++
+  assert.equal(n, 30)
+})

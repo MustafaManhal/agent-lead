@@ -49,6 +49,8 @@ export const EVENTS = {
   milestone: 'every task of a milestone is done',
 }
 const DEFAULTS = { maxPerHour: 12, pollSeconds: 30, quietMinutes: 20, blockedMinutes: 15, ack: true }
+// Every text counts toward this, answers to "status" and acks included, so no loop can run up a bill.
+const HARD_MAX_PER_HOUR = 30
 const SMS_MAX = 600
 
 export function configPath() {
@@ -310,6 +312,8 @@ export class Phone {
     this.now = now
     this.log = log
     this.sentAt = []
+    this.allSentAt = []
+    this.sentTexts = new Map() // text → time, to drop our own texts when they come back (a Mac that sees both lines)
     this.alerted = new Set()
     this.seen = new Set()
     this.since = now() - 60_000
@@ -331,13 +335,18 @@ export class Phone {
   async text(text, { budget = true } = {}) {
     const t = this.now()
     this.sentAt = this.sentAt.filter((x) => t - x < 3_600_000)
-    if (budget && this.sentAt.length >= this.cfg.maxPerHour) {
-      this.log(`phone: hour budget (${this.cfg.maxPerHour}) used, not sent: ${clip(text, 60)}`)
+    this.allSentAt = this.allSentAt.filter((x) => t - x < 3_600_000)
+    if ((budget && this.sentAt.length >= this.cfg.maxPerHour) || this.allSentAt.length >= HARD_MAX_PER_HOUR) {
+      this.log(`phone: hour budget used, not sent: ${clip(text, 60)}`)
       return false
     }
-    this.sentAt.push(t)
+    if (budget) this.sentAt.push(t)
+    this.allSentAt.push(t)
+    const body = clip(`${this.project ? `[${this.project}] ` : ''}${text}`, SMS_MAX)
+    this.sentTexts.set(body.trim(), t)
+    for (const [k, at] of this.sentTexts) if (t - at > 86_400_000) this.sentTexts.delete(k)
     try {
-      await this.provider.send(clip(`${this.project ? `[${this.project}] ` : ''}${text}`, SMS_MAX))
+      await this.provider.send(body)
       return true
     } catch (e) {
       this.log(`phone: send failed: ${e.message}`)
@@ -413,6 +422,13 @@ export class Phone {
         out.push({ ignored: 'not the owner' })
         continue
       }
+      // Our own text coming back: the Mac also holds the owner's line (same Apple ID), so what we sent shows up as
+      // received. Anything we sent, or anything in our "[project] " format, is never a reply.
+      const body = String(m.text ?? '').trim()
+      if (this.sentTexts.has(body) || (this.project && body.startsWith(`[${this.project}] `))) {
+        out.push({ ignored: 'our own text' })
+        continue
+      }
       const agents = hub.agents()
       const r = parseReply(m.text, agents.map((a) => a.name))
       if (!r) continue
@@ -467,7 +483,7 @@ export function attachPhone({ hub, project, computeBoard, agentView, log: rawLog
       }
       const keep = phone
       phone = new Phone({ cfg, provider: makeProvider(cfg, fetchImpl), project, log })
-      if (keep) Object.assign(phone, { board: keep.board, lastSeq: keep.lastSeq, seen: keep.seen, since: keep.since, alerted: keep.alerted, sentAt: keep.sentAt })
+      if (keep) Object.assign(phone, { board: keep.board, lastSeq: keep.lastSeq, seen: keep.seen, since: keep.since, alerted: keep.alerted, sentAt: keep.sentAt, allSentAt: keep.allSentAt, sentTexts: keep.sentTexts, muted: keep.muted })
       log(`phone: texts on (${cfg.provider}${cfg.provider === 'telegram' ? '' : `, to ${mask(cfg.to)}`})`)
     } catch (e) {
       log(`phone: ${e.message}`)
