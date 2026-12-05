@@ -12,9 +12,10 @@
 //             Same code path as imessage (AppleScript out, chat.db in), with the SMS service.
 // The others are free and need internet on the phone (Wi-Fi or mobile data):
 //   email     two mailboxes: the hub's own mailbox (Gmail with an app password, or any SMTP 465 / IMAP 993 account)
-//             sends each alert as one email to the owner's address and reads the owner's replies from its inbox
-//             (tools/mail.mjs). Only mail from the owner's address, on a "[project]" subject, that does not fail
-//             DKIM/DMARC, counts as a reply.
+//             sends each alert to the owner's address and reads the owner's mail from its inbox (tools/mail.mjs).
+//             All of it is one conversation ("[project] agent-lead"): each e-mail answers the newest one, and an
+//             answer goes under the owner's message, in their thread. Every mail from the owner's address that does
+//             not fail DKIM/DMARC is read and answered, whatever its subject.
 //   imessage  the Mac's Messages app, signed in with a second Apple ID (not the iPhone's), sends iMessages to the
 //             owner's iPhone through AppleScript; replies are read from ~/Library/Messages/chat.db with sqlite3
 //             (macOS only; the app that runs the hub needs Full Disk Access, and Automation for Messages).
@@ -215,11 +216,12 @@ export function makeProvider(cfg, fetchImpl = globalThis.fetch, exec = run) {
     const smtp = { host: e.smtpHost ?? 'smtp.gmail.com', port: e.smtpPort ?? 465, secure: e.secure !== false, user: e.user, pass: e.pass }
     const imap = { host: e.imapHost ?? 'imap.gmail.com', port: e.imapPort ?? 993, secure: e.secure !== false, user: e.user, pass: e.pass }
     return {
-      async send(text) {
-        const first = text.split('\n')[0]
-        const subject = first.length > 90 ? `${first.slice(0, 89)}…` : first
-        const footer = '\n\n--\nReply to this e-mail: plain text goes to the lead, "2: …" to worker-2, "all: …" to everyone. "status" for the team, "mute" or "unmute" for the alerts.'
-        return smtpSend({ ...smtp, to: cfg.to, subject, text: `${text}${footer}`, fromName: e.fromName ?? 'agent-lead' })
+      // One conversation: every e-mail answers the newest message in the thread (ours or the owner's), so the mail
+      // app shows them under each other instead of a new subject each time. `thread` is the Phone's { subject, last, refs }.
+      async send(text, thread = {}) {
+        const base = thread.subject || 'agent-lead'
+        const footer = '\n\n--\nReply here: plain text goes to the lead, "2: …" to worker-2, "all: …" to everyone. "status" for the team, "mute" or "unmute" for the alerts.'
+        return smtpSend({ ...smtp, to: cfg.to, subject: thread.last ? `Re: ${base}` : base, text: `${text}${footer}`, fromName: e.fromName ?? 'agent-lead', inReplyTo: thread.last ?? undefined, references: thread.refs ?? [] })
       },
       async poll(sinceMs) {
         return imapReplies({ ...imap, from: cfg.to, sinceMs })
@@ -330,14 +332,23 @@ export function teamLine(agents, project) {
 
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 
+/** "Re: Fwd: [demo] agent-lead" → "[demo] agent-lead": the subject a thread is known by. */
+export const baseSubject = (s) => String(s ?? '').replace(/^\s*((re|fwd?|aw|sv|antw|رد)\s*(\[\d+\])?\s*:\s*)+/i, '').trim()
+
+const REFS_MAX = 30
+const addRef = (refs, id) => {
+  const all = [...(refs ?? []).filter((r) => r !== id), id]
+  return all.length > REFS_MAX ? [all[0], ...all.slice(-(REFS_MAX - 1))] : all
+}
+
 /**
  * The hub's side: decides what to text and turns replies into hub messages. Pure apart from the provider and the
  * clock, so tests drive it with a fake provider.
  */
 export class Phone {
-  constructor({ cfg, provider, project = '', now = () => Date.now(), log = () => {} }) {
-    // E-mail: no "Sent to lead." mail after every reply, and a slower poll (IMAP logs in each time).
-    const byProvider = cfg.provider === 'email' ? { ack: false, pollSeconds: 60 } : {}
+  constructor({ cfg, provider, project = '', now = () => Date.now(), log = () => {}, thread = null, saveThread = () => {} }) {
+    // E-mail: a slower poll (IMAP logs in each time).
+    const byProvider = cfg.provider === 'email' ? { pollSeconds: 60 } : {}
     this.cfg = { ...DEFAULTS, ...byProvider, ...cfg, events: { ...Object.fromEntries(Object.keys(EVENTS).map((k) => [k, true])), ...(cfg.events ?? {}) } }
     this.provider = provider
     this.project = project
@@ -352,6 +363,22 @@ export class Phone {
     this.board = null
     this.lastSeq = null
     this.muted = Boolean(cfg.muted)
+    // E-mail only: the conversation every e-mail goes into ({ subject, last: Message-ID, refs: [Message-ID] }).
+    this.thread = thread?.subject ? thread : { subject: `${project ? `[${project}] ` : ''}agent-lead`, last: null, refs: [] }
+    this.saveThread = saveThread
+  }
+
+  get email() {
+    return this.cfg.provider === 'email'
+  }
+
+  setThread(thread) {
+    this.thread = thread
+    try {
+      this.saveThread(thread)
+    } catch (e) {
+      this.log(`phone: thread not saved: ${e.message}`)
+    }
   }
 
   allowed(event) {
@@ -378,7 +405,8 @@ export class Phone {
     this.sentTexts.set(body.trim(), t)
     for (const [k, at] of this.sentTexts) if (t - at > 86_400_000) this.sentTexts.delete(k)
     try {
-      await this.provider.send(body)
+      const id = await this.provider.send(body, this.thread)
+      if (this.email && typeof id === 'string') this.setThread({ ...this.thread, last: id, refs: addRef(this.thread.refs, id) })
       return true
     } catch (e) {
       this.log(`phone: send failed: ${e.message}`)
@@ -454,25 +482,32 @@ export class Phone {
         out.push({ ignored: 'not the owner' })
         continue
       }
-      // E-mail: only replies on our subjects, and nothing that fails the sender checks.
+      // E-mail: nothing that fails the sender checks. Any subject counts: a new e-mail from the owner is answered too.
       if (m.authFailed) {
         out.push({ ignored: 'failed DKIM/DMARC' })
         continue
       }
-      if (m.subject !== undefined && this.project && !m.subject.includes(`[${this.project}]`) && !m.subject.includes('[agent-lead]')) {
-        out.push({ ignored: 'not about this project' })
-        continue
-      }
       // Our own text coming back: the Mac also holds the owner's line (same Apple ID), so what we sent shows up as
-      // received. Anything we sent, or anything in our "[project] " format, is never a reply.
+      // received. Anything we sent, or anything in our "[project] " format, is never a reply. (Mail from the owner's
+      // address is never ours: the hub sends from its own mailbox.)
       const body = String(m.text ?? '').trim()
-      if (this.sentTexts.has(body) || (this.project && body.startsWith(`[${this.project}] `))) {
+      if (!this.email && (this.sentTexts.has(body) || (this.project && body.startsWith(`[${this.project}] `)))) {
         out.push({ ignored: 'our own text' })
         continue
       }
+      // The answer, and every e-mail after it, goes under the owner's message: in their thread, as a reply to it.
+      if (this.email && m.messageId) {
+        this.setThread({ subject: baseSubject(m.subject) || this.thread.subject, last: m.messageId, refs: addRef(m.references, m.messageId) })
+      }
       const agents = hub.agents()
       const r = parseReply(m.text, agents.map((a) => a.name))
-      if (!r) continue
+      if (!r) {
+        if (this.email) {
+          await this.text('Got your e-mail, but found no text above the quoted part. Write your message at the top and send it again.', { budget: false })
+          out.push({ empty: true })
+        }
+        continue
+      }
       if (r.command === 'status') await this.text(teamLine(agents, ''), { budget: false })
       else if (r.command === 'help') await this.text('Reply with plain text to answer the lead. "2: text" or "worker-2: text" to a worker, "all: text" to everyone. "status" for the team, "mute" or "unmute" for the alerts.', { budget: false })
       else if (r.command === 'mute') {
@@ -483,7 +518,10 @@ export class Phone {
         await this.text('Alerts on again.', { budget: false })
       } else {
         hub.send('owner', { to: r.to, kind: r.to === 'lead' ? 'answer' : 'instruction', text: `(${this.cfg.provider === 'email' ? 'by e-mail' : 'by text message'}) ${r.text}` })
-        if (this.cfg.ack) await this.text(`Sent to ${r.to}.`, { budget: false })
+        if (this.cfg.ack) {
+          const who = r.to === 'all' ? 'everyone' : r.to === 'lead' ? 'the lead' : r.to
+          await this.text(this.email ? `Got it. Sent to ${who}; the answer comes in this thread.` : `Sent to ${r.to}.`, { budget: false })
+        }
       }
       out.push(r)
     }
@@ -499,7 +537,26 @@ export class Phone {
  * Wires a Phone into a running hub: reloads the settings every minute (so `phone.mjs on|off|setup` needs no restart),
  * watches the board, the messages and the agents, and polls for replies. Returns a stop function. Never throws.
  */
+// The e-mail thread per project, next to the settings, so a hub restart keeps writing into the same conversation.
+const threadPath = (file) => path.join(path.dirname(file), 'phone-thread.json')
+function readThread(file, project) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))[project || '-'] ?? null
+  } catch {
+    return null
+  }
+}
+function writeThread(file, project, thread) {
+  let all = {}
+  try {
+    all = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {}
+  all[project || '-'] = thread
+  writeFileSync(file, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 })
+}
+
 export function attachPhone({ hub, project, computeBoard, agentView, log: rawLog = console.log, file = configPath(), fetchImpl }) {
+  const threadFile = threadPath(file)
   // The same problem every tick (no permission, no network) is logged once until it changes.
   let last = ''
   const log = (line) => {
@@ -523,7 +580,7 @@ export function attachPhone({ hub, project, computeBoard, agentView, log: rawLog
         return
       }
       const keep = phone
-      phone = new Phone({ cfg, provider: makeProvider(cfg, fetchImpl), project, log })
+      phone = new Phone({ cfg, provider: makeProvider(cfg, fetchImpl), project, log, thread: keep?.thread ?? readThread(threadFile, project), saveThread: (t) => writeThread(threadFile, project, t) })
       if (keep) Object.assign(phone, { board: keep.board, lastSeq: keep.lastSeq, seen: keep.seen, since: keep.since, alerted: keep.alerted, sentAt: keep.sentAt, allSentAt: keep.allSentAt, sentTexts: keep.sentTexts, muted: keep.muted })
       log(`phone: texts on (${cfg.provider}${cfg.provider === 'telegram' ? '' : `, to ${mask(cfg.to)}`})`)
     } catch (e) {

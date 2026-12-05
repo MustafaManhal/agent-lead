@@ -64,15 +64,26 @@ export function encodeHeader(value) {
 
 const wrap76 = (b64) => b64.replace(/.{1,76}/g, (l) => `${l}${CRLF}`)
 
-/** One plain-text message, UTF-8, base64 body (Arabic safe). */
-export function buildMessage({ from, fromName, to, subject, text, date = new Date(), messageId }) {
+const msgId = (s) => (/^<[^<>\s]+>$/.test(String(s ?? '').trim()) ? String(s).trim() : null)
+
+/**
+ * One plain-text message, UTF-8, base64 body (Arabic safe). `inReplyTo` and `references` (Message-IDs) put it in an
+ * existing conversation: Gmail and Apple Mail thread on them plus the subject.
+ */
+export function buildMessage({ from, fromName, to, subject, text, date = new Date(), messageId, inReplyTo, references = [] }) {
   const id = messageId ?? `<${randomBytes(12).toString('hex')}@agent-lead>`
+  const parent = msgId(inReplyTo)
+  // A long References line is folded; the newest ids matter most, so keep the first (the root) and the last 18.
+  const refs = [...new Set(references.map(msgId).filter(Boolean))]
+  const keep = refs.length > 19 ? [refs[0], ...refs.slice(-18)] : refs
   const headers = [
     `From: ${fromName ? `${encodeHeader(fromName)} ` : ''}<${from}>`,
     `To: <${to}>`,
     `Subject: ${encodeHeader(subject)}`,
     `Date: ${date.toUTCString().replace('GMT', '+0000')}`,
     `Message-ID: ${id}`,
+    ...(parent ? [`In-Reply-To: ${parent}`] : []),
+    ...(keep.length ? [`References: ${keep.join(`${CRLF} `)}`] : []),
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset=utf-8',
     'Content-Transfer-Encoding: base64',
@@ -92,7 +103,7 @@ const smtpReply = (buf) => {
   return -1
 }
 
-export async function smtpSend({ host, port = 465, secure = true, user, pass, to, subject, text, fromName }) {
+export async function smtpSend({ host, port = 465, secure = true, user, pass, to, subject, text, fromName, inReplyTo, references }) {
   const sock = await connect({ host, port, secure })
   const read = reader(sock)
   const expect = async (code, what) => {
@@ -111,7 +122,7 @@ export async function smtpSend({ host, port = 465, secure = true, user, pass, to
     await cmd(`MAIL FROM:<${user}>`, 250, 'MAIL FROM')
     await cmd(`RCPT TO:<${to}>`, 250, 'RCPT TO')
     await cmd('DATA', 354, 'DATA')
-    const { id, raw } = buildMessage({ from: user, fromName, to, subject, text })
+    const { id, raw } = buildMessage({ from: user, fromName, to, subject, text, inReplyTo, references })
     const stuffed = raw.replace(/(^|\r\n)\./g, '$1..')
     sock.write(`${stuffed}${CRLF}.${CRLF}`)
     await expect(250, 'message')
@@ -242,7 +253,8 @@ export function replyText(text) {
 export const addressOf = (from) => (/<([^>]+)>/.exec(String(from ?? ''))?.[1] ?? String(from ?? '')).trim().toLowerCase()
 
 /**
- * Mail from `from` in INBOX since `sinceMs` (at most `limit`, newest), as { id, from, subject, text, at, authFailed }.
+ * Mail from `from` in INBOX since `sinceMs` (at most `limit`, newest), as
+ * { id, from, subject, text, at, authFailed, messageId, references } (references: the ids it answers, oldest first).
  * Read-only: BODY.PEEK leaves the messages unread.
  */
 export async function imapReplies({ host, port = 993, secure = true, user, pass, from, sinceMs, limit = 20 }) {
@@ -283,6 +295,8 @@ export async function imapReplies({ host, port = 993, secure = true, user, pass,
         at: Date.parse(headers.date ?? '') || 0,
         // A forged sender fails these; a real reply from a big provider passes dkim or dmarc.
         authFailed: Boolean(auth) && !/dkim=pass|dmarc=pass/.test(auth),
+        messageId: /<[^<>\s]+>/.exec(headers['message-id'] ?? '')?.[0] ?? null,
+        references: [...new Set([...(headers.references ?? '').matchAll(/<[^<>\s]+>/g), ...(headers['in-reply-to'] ?? '').matchAll(/<[^<>\s]+>/g)].map((x) => x[0]))],
       })
     }
     await cmd('LOGOUT').catch(() => {})

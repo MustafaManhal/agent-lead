@@ -31,8 +31,11 @@ service.
 
 - **Providers.** Free, need internet on the phone (Wi-Fi or mobile data):
   `email`: two mailboxes. A hub mailbox (Gmail with an app password, or any SMTP 465 / IMAP 993 account) sends one
-  e-mail per alert to the owner's address and reads the owner's replies from its inbox without marking them read;
-  only mail from the owner, on a "[project]" subject, that does not fail DKIM/DMARC counts (`tools/mail.mjs`).
+  e-mail per alert to the owner's address and reads the owner's mail from its inbox without marking it read
+  (`tools/mail.mjs`). It is one conversation, "[project] agent-lead": each e-mail replies to the newest one
+  (In-Reply-To/References), and an answer goes under the owner's own message, in that thread; the thread survives a
+  hub restart (`phone-thread.json` next to the settings). Every mail from the owner that does not fail DKIM/DMARC is
+  read and answered, whatever its subject.
   `imessage`: the Mac's Messages app, signed in with a second Apple ID (not the iPhone's, or the phone gets no alert),
   sends iMessages through AppleScript; replies are read from `~/Library/Messages/chat.db` with `sqlite3`. macOS asks
   once for Automation (Messages), and the app that runs the hub needs Full Disk Access to read the replies.
@@ -49,7 +52,8 @@ service.
   task of a milestone done. At most 12 texts an hour (`maxPerHour`).
 - **Replies** are read only from the owner's own number, Apple ID or Telegram chat. Plain text goes to the lead as an `answer` from `owner`;
   `2: …` or `worker-2: …` goes to that worker, `all: …` to everyone; `status` answers with each agent's task, progress
-  and state; `mute` / `unmute` pause the alerts; `help` lists this. Each reply is acknowledged ("Sent to lead.").
+  and state; `mute` / `unmute` pause the alerts; `help` lists this. Each reply is acknowledged ("Sent to lead."; by e-mail "Got it. Sent to the lead; the answer comes in this
+  thread.", and an e-mail with no text above the quote is answered too).
 - **The lead's side.** To reach the owner, `hub_send` to `owner` (kind `question` when an answer is needed): with
   texts on, it reaches the phone. The answer comes back as a hub message from `owner`, so `agent-lead-hub wait` wakes
   the lead for it like any report. The hub reloads the settings every minute: `phone.mjs on|off|events|setup` need no
