@@ -128,7 +128,8 @@ when it skipped something, and in Claude Code the guard hook adds the same lines
 - unread messages (with the latest one quoted): call `hub_inbox` now;
 - a working card that has not changed for 4 minutes (`STATUS_STALE_MS`): call `hub_status`;
 - a working card with no task, or a progress bar still empty after a minute: set them;
-- a lock held longer than 2 minutes (`LOCK_REMIND_MS`): release it.
+- a file lock held longer than 2 minutes (`LOCK_REMIND_MS`): release it. Resource locks in capitals (`HEAVY-RUN`) and
+  locks taken with a longer `minutes` on purpose are not nagged.
 
 Going `idle` or `reported` releases every lock the worker holds, and a forgotten lock still expires after its
 lifetime (10 minutes by default). The lead gets no reminders except the unread-message line.

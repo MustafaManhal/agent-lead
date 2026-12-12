@@ -31,8 +31,10 @@ THE WORKER LOOP: every task, in this order
 3. BETWEEN STEPS. hub_inbox {wait_seconds: 0}. Read every message and act on it before your next step: an
    instruction or answer from the lead or the owner comes before your own plan. "stop" means stop now.
 4. EVERY EDIT. hub_lock {paths: [the repo-relative files of this one edit]} -> edit -> hub_unlock {paths} at once.
-   A lock is for seconds, never for a build, a test run, a wait or the whole task. If another agent holds the file,
-   hub_lock waits for it; never edit a file someone else holds.
+   A file lock is for seconds, never for a build, a test run, a wait or the whole task. If another agent holds the
+   file, hub_lock waits for it; never edit a file someone else holds. A resource lock (a name in capitals such as
+   HEAVY-RUN, when the project asks to run builds or test suites one at a time) is held for that one run and released
+   right after it.
 5. STUCK OR UNSURE. hub_send {to: "lead", kind: "question", task, text} and hub_status {state: "blocked", doing:
    "waiting for the lead: <question>"}. Do not guess. Keep working on parts that do not depend on the answer and
    check hub_inbox between them.
@@ -57,6 +59,9 @@ NEVER
 THE LEAD reads hub_inbox for reports and questions, answers each one, and gives tasks with hub_assign.`
 
 const now = () => Date.now()
+
+/** A lock on a named resource such as HEAVY-RUN (capitals, no path), not on a file. */
+export const isResource = (p) => /^[A-Z0-9][A-Z0-9_-]*$/.test(p)
 
 /** A repo-relative path: forward slashes, no leading "./" or "/", no "..". A trailing "/" marks a folder. */
 export function normPath(p) {
@@ -193,7 +198,9 @@ export class Hub {
       if (!a.task) out.push('Your card shows no task. Call hub_status with task set to the key you are working on.')
       else if (a.progress == null || (a.progress === 0 && age > 60 * 1000)) out.push(`Your progress bar for ${a.task} is empty. Call hub_status with progress (0 to 100) and raise it at every step.`)
     }
-    const held = Object.values(this.locks).filter((l) => l.holder === name && t - l.at > LOCK_REMIND_MS)
+    // Resource locks (HEAVY-RUN) cover a whole build or test run, and a lock taken with a longer lifetime on purpose
+    // is meant to last: only file locks with the default lifetime are expected back within one edit.
+    const held = Object.values(this.locks).filter((l) => l.holder === name && !isResource(l.path) && !l.long && t - l.at > LOCK_REMIND_MS)
     if (held.length) out.push(`You still hold lock(s) on ${held.map((l) => l.path).join(', ')} (${Math.round((t - Math.min(...held.map((l) => l.at))) / 60000)} min). A lock is for one edit: if it is written, call hub_unlock now.`)
     return out
   }
@@ -344,7 +351,7 @@ export class Hub {
       for (;;) {
         const held = this.conflicts(name, list)
         if (!held.length) {
-          for (const p of list) this.locks[p] = { path: p, holder: name, reason: String(reason).slice(0, 200), at: now(), until: now() + ttl }
+          for (const p of list) this.locks[p] = { path: p, holder: name, reason: String(reason).slice(0, 200), at: now(), until: now() + ttl, long: ttl > LOCK_MINUTES * 60 * 1000 }
           if (a.state === 'blocked') a.state = before
           this.changed()
           return { granted: true, paths: list, heldBy: [] }

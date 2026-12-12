@@ -150,6 +150,12 @@ test('reminders: a worker is told what it skipped; going idle or reported releas
   for (const l of Object.values(hub.locks)) l.at = Date.now() - LOCK_REMIND_MS - 60 * 1000
   assert.match(hub.reminders('worker-1').join('\n'), /still hold lock\(s\) on src\/a\.ts, src\/b\.ts \(3 min\)/)
 
+  hub.unlock('worker-1')
+  await hub.lock('worker-1', { paths: ['HEAVY-RUN'] })
+  await hub.lock('worker-1', { paths: ['src/long.ts'], minutes: 30 })
+  for (const l of Object.values(hub.locks)) l.at = Date.now() - 20 * 60 * 1000
+  assert.deepEqual(hub.reminders('worker-1'), [], 'a resource lock and a lock taken long on purpose are not nagged')
+
   hub.setStatus('worker-1', { state: 'reported' })
   assert.deepEqual(Object.keys(hub.locks), [], 'reported releases every lock')
   await hub.lock('worker-1', { paths: ['src/a.ts'] })

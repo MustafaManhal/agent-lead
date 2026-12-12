@@ -46,8 +46,9 @@ tool) add "HUB REMINDERS". Do what they say at once.
    while you work.
 3. **Between steps.** `hub_inbox {wait_seconds: 0}`. Act on every message before your next step: the lead's or the
    owner's instruction or answer comes before your own plan; "stop" means stop now.
-4. **Every edit.** `hub_lock {paths}` → edit → `hub_unlock {paths}` at once. A lock is for seconds, never for a build,
-   a test run, a wait or the whole task. If the answer lists `alsoChangedBy`, another checkout changed that file too:
+4. **Every edit.** `hub_lock {paths}` → edit → `hub_unlock {paths}` at once. A file lock is for seconds, never for a
+   build, a test run, a wait or the whole task. A resource lock in capitals (such as `HEAVY-RUN`, when the project runs
+   builds and test suites one at a time) is held for that one run and released right after it. If the answer lists `alsoChangedBy`, another checkout changed that file too:
    keep your edit small and mention it in the report.
 5. **Stuck or unsure.** `hub_send {to: "lead", kind: "question"}` and `hub_status {state: "blocked"}`. Do not guess.
    Work on parts that do not depend on the answer; check `hub_inbox` between them.
