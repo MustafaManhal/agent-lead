@@ -477,7 +477,9 @@ async function startServer(args) {
           const reported = Math.max(0, ...hub.messages.filter((m) => m.from === agent && m.kind === 'report' && m.task === t.key).map((m) => m.at))
           return (me.task === t.key && me.state === 'working') || hub.messages.some((m) => m.to === agent && m.kind === 'instruction' && m.task === t.key && m.at > reported)
         }
-        const todo = mine.find((t) => (t.briefState === 'round' || t.briefState === 'ready') && given(t))
+        // A task the lead or the owner gave stays this worker's task even while the plan's queue puts an older brief
+        // of the same worker first ("wait"): the instruction is what counts.
+        const todo = mine.find((t) => (t.briefState === 'round' || t.briefState === 'ready') && given(t)) ?? mine.find((t) => t.briefState === 'wait' && given(t))
         const waiting = mine.find((t) => t.briefState === 'report')
         const unread = hub.unread(agent).length
         if (name === 'hub_join') me.joined = true

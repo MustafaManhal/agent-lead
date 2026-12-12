@@ -413,6 +413,19 @@ test('one plain setting in every CLI: a bridge outside the project joins by name
   assert.equal((await h.call('worker-1', 'hub_join', { agent: 'worker-2' })).error, true)
 })
 
+test('a task the lead gave stays the worker\'s task even when an older brief of the same worker is queued first', async (t) => {
+  const h = await setup(t)
+  await writeFile(join(h.dir, '.agent-lead/briefs/01-settings.md'), BRIEF.replace('Worker: any', 'Worker: worker-1'))
+  await writeFile(join(h.dir, '.agent-lead/briefs/02-export.md'), BRIEF.replace('# Task 01: Settings', '# Task 02: Export').replace('Item: Settings screen', 'Item: Export screen').replace('Worker: any', 'Worker: worker-1').replace('src/settings.ts', 'src/export.ts'))
+  await h.call('lead', 'hub_assign', { task: 'M1-3', worker: 'worker-1' })
+  const me = (await h.call('worker-1', 'hub_join', { agent: 'worker-1' })).value
+  assert.match(me.next, /unread/, 'the instruction waits in the inbox first')
+  await h.call('worker-1', 'hub_inbox')
+  const again = (await h.call('worker-1', 'hub_whoami')).value
+  assert.match(again.next, /Do M1-3 now/)
+  assert.doesNotMatch(again.next, /No task/)
+})
+
 test('agent-lead-hub <n> <cli>: finds the checkout from anywhere and builds the CLI command', async (t) => {
   const h = await setup(t)
   const run = (...a) => exec(process.execPath, [HUB, ...a], { cwd: h.base, env: h.env })
