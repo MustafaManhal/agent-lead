@@ -227,7 +227,11 @@ with the prompt that joins the hub. Then:
 - a worker's report or question wakes the lead: the lead keeps `agent-lead-hub wait` running in the background, and
   its exit starts the review (the Stop hook does not let the lead go quiet without it);
 - before editing a file an agent locks it; anyone else who needs that file waits a few seconds for the release.
-  Claude Code agents are also stopped by a hook if they forget.
+  Claude Code agents are also stopped by a hook if they forget;
+- every worker gets the same seven-step loop when it joins (status with progress at every step, inbox between steps,
+  lock-edit-unlock, report then `hub_report`, then wait), and the hub holds it to it: a worker that skips a step sees
+  "HUB REMINDERS" in its next hub answer (unread messages, a card unchanged for 4 minutes, no progress, a lock held past
+  2 minutes). Going idle or reported releases its locks.
 
 - optional phone messages: `node <skill>/tools/phone.mjs setup` once, in your own terminal. Free: e-mail (a hub mailbox
   sends, your own address replies), iMessage from the Mac's Messages app (signed in with a second Apple ID) or a Telegram bot. Plain SMS with no internet on the phone:

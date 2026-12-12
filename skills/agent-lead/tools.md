@@ -34,7 +34,7 @@ Write the full path into the project's LEAD.md and briefs (section 4, Commands),
 | `phone.mjs setup \| test \| status \| on \| off \| events <list>` | Optional messages to the owner's phone (e-mail between two mailboxes, iMessage from the Mac, SMS through the Mac, Telegram bot, Twilio SMS or an Android gateway phone) and replies back into the hub; settings in `~/.config/agent-lead/phone.json`. See workflows/hub.md "Phone texts". |
 | `hub.mjs send <to> <text> [--as lead]` / `release <agent>` | A message from the shell / drop an agent's locks (`land.mjs` does it after a merge). |
 
-MCP tools: `hub_join` (name yourself; returns `next`), `hub_whoami`, `hub_status` (with `progress` 0 to 100 for the card's bar), `hub_agents`, `hub_send`, `hub_inbox` (waits up to 55 s), `hub_lock`
+MCP tools: `hub_join` (name yourself; returns `next` and the worker rules), `hub_whoami`, `hub_status` (with `progress` 0 to 100 for the card's bar), `hub_agents`, `hub_send`, `hub_inbox` (waits up to 55 s), `hub_lock`
 (all-or-none, waits for a release), `hub_unlock`, `hub_locks`, `hub_board`, `hub_history`, `hub_report`, and for the
 lead `hub_assign` and `hub_move`. `hooks/hub-guard.mjs` (Claude Code) refuses an edit to a file another agent holds
 and mentions unread messages after each tool.

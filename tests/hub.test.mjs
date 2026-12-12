@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { Hub, normPath, overlaps } from '../skills/agent-lead/tools/hub-core.mjs'
+import { Hub, LOCK_REMIND_MS, normPath, overlaps, RULES, STATUS_STALE_MS } from '../skills/agent-lead/tools/hub-core.mjs'
 import { agentName, ensureCli, joinPrompt } from '../skills/agent-lead/tools/hub.mjs'
 import { teamView } from '../skills/agent-lead/team-view.mjs'
 
@@ -121,6 +121,45 @@ test('progress: a new task starts at 0, values are clamped, a report fills the b
   assert.doesNotMatch(none, /progressbar/)
 })
 
+test('reminders: a worker is told what it skipped; going idle or reported releases its locks', async () => {
+  const hub = new Hub()
+  hub.touch('lead')
+  hub.setStatus('worker-1', { task: 'M2-1', doing: 'reading the brief', progress: 5 })
+  assert.deepEqual(hub.reminders('worker-1'), [], 'all is well right after a status')
+  assert.deepEqual(hub.reminders('lead'), [], 'the lead gets none')
+
+  hub.send('lead', { to: 'worker-1', kind: 'instruction', text: 'Also fix the footer.' })
+  assert.match(hub.reminders('worker-1').join('\n'), /1 unread message\(s\), latest from lead \(instruction\): "Also fix the footer\."/)
+  await hub.inbox('worker-1')
+  assert.deepEqual(hub.reminders('worker-1'), [])
+
+  hub.agents['worker-1'].statusAt = Date.now() - STATUS_STALE_MS - 60 * 1000
+  assert.match(hub.reminders('worker-1').join('\n'), /Your card has not changed for 5 min/)
+  hub.setStatus('worker-1', { doing: 'building', progress: 30 })
+  assert.deepEqual(hub.reminders('worker-1'), [])
+
+  hub.setStatus('worker-1', { task: 'M2-2', doing: 'reading' })
+  hub.agents['worker-1'].statusAt = Date.now() - 2 * 60 * 1000
+  assert.match(hub.reminders('worker-1').join('\n'), /progress bar for M2-2 is empty/)
+  hub.setStatus('worker-1', { task: '', doing: 'something' })
+  assert.match(hub.reminders('worker-1').join('\n'), /shows no task/)
+  hub.setStatus('worker-1', { task: 'M2-2', progress: 40 })
+
+  await hub.lock('worker-1', { paths: ['src/a.ts', 'src/b.ts'] })
+  assert.deepEqual(hub.reminders('worker-1'), [], 'a fresh lock is fine')
+  for (const l of Object.values(hub.locks)) l.at = Date.now() - LOCK_REMIND_MS - 60 * 1000
+  assert.match(hub.reminders('worker-1').join('\n'), /still hold lock\(s\) on src\/a\.ts, src\/b\.ts \(3 min\)/)
+
+  hub.setStatus('worker-1', { state: 'reported' })
+  assert.deepEqual(Object.keys(hub.locks), [], 'reported releases every lock')
+  await hub.lock('worker-1', { paths: ['src/a.ts'] })
+  hub.setStatus('worker-1', { state: 'idle' })
+  assert.deepEqual(Object.keys(hub.locks), [], 'idle releases every lock')
+  assert.deepEqual(hub.reminders('worker-1'), [], 'an idle worker is not nagged about its card')
+  assert.match(RULES, /THE WORKER LOOP/)
+  for (const step of ['START', 'EVERY STEP', 'BETWEEN STEPS', 'EVERY EDIT', 'STUCK OR UNSURE', 'DONE', 'AFTER THE REPORT']) assert.match(RULES, new RegExp(step))
+})
+
 // ---- The server ------------------------------------------------------------------------------------------------
 
 const PLAN = '# Demo plan\n\n## Milestones\n\n### M1. Basics\n- [x] Scaffold. `{easy}`\n- [ ] Settings screen (#3). `{hard}`\n- [ ] Export screen. `{easy}`\n\n## 4. Owner tasks\n- [ ] Buy the domain.\n'
@@ -183,7 +222,7 @@ async function setup(t, { phone = null } = {}) {
     } catch {
       value = text
     }
-    return { error: r.result.isError === true, value }
+    return { error: r.result.isError === true, value, reminders: r.result.content[1]?.text ?? null }
   }
   const api = async (path, body) => {
     const res = await fetch(`${url}${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json', origin: url }, body: JSON.stringify(body) } : undefined)
@@ -299,7 +338,12 @@ test('stdio bridge and the Claude Code guard hook', async (t) => {
   assert.match(denied.hookSpecificOutput.permissionDecisionReason, /lead holds a hub lock on src\/settings\.ts \(renaming\)/)
   await h.call('lead', 'hub_send', { to: 'worker-1', text: 'ping' })
   const post = JSON.parse((await hook('post', { cwd: h.wt, tool_name: 'Bash' })).out)
-  assert.match(post.hookSpecificOutput.additionalContext, /1 unread message/)
+  assert.match(post.hookSpecificOutput.additionalContext, /agent-lead hub reminders for worker-1 \(do these now\):\n- You have 1 unread message/)
+  assert.equal((await hook('post', { cwd: h.wt, tool_name: 'mcp__agent-lead-hub__hub_status' })).out, '', "a worker's hub tools carry their own reminders")
+  await h.call('worker-1', 'hub_inbox')
+  await h.call('worker-1', 'hub_status', { doing: 'building' })
+  const noTask = JSON.parse((await hook('post', { cwd: h.wt, tool_name: 'Bash' })).out)
+  assert.match(noTask.hookSpecificOutput.additionalContext, /shows no task/, 'a worker hears about a skipped rule from any tool')
 })
 
 async function bridge(h, cwd, lines) {
@@ -343,9 +387,18 @@ test('one plain setting in every CLI: a bridge outside the project joins by name
   assert.equal(me.agent, 'worker-1')
   assert.match(me.next, /No task for you yet/)
   assert.equal(JSON.parse(who.result.content[0].text).agent, 'worker-1')
+  assert.match(me.rules, /THE WORKER LOOP/, 'hub_join hands over the rules')
+  assert.match(me.read, /follow them for the whole session/)
 
   // With a task assigned, "next" says to do it and carries its prompt.
   await h.call('lead', 'hub_assign', { task: 'M1-2', worker: 'worker-1' })
+  await h.call('worker-1', 'hub_inbox')
+  const queued = await h.call('worker-1', 'hub_status', { task: 'M1-2', doing: 'reading', progress: 5 })
+  assert.equal(queued.reminders, null, 'nothing to remind right after a status')
+  await h.call('lead', 'hub_send', { to: 'worker-1', kind: 'instruction', text: 'Use the new token.' })
+  const nudged = await h.call('worker-1', 'hub_status', { doing: 'building', progress: 30 })
+  assert.match(nudged.reminders, /HUB REMINDERS \(do these now\):\n- You have 1 unread message\(s\), latest from lead \(instruction\): "Use the new token\."/)
+  assert.equal((await h.call('lead', 'hub_agents')).reminders, null, 'the lead gets no reminders')
   await h.call('worker-1', 'hub_inbox')
   const again = (await h.call('worker-1', 'hub_join', { agent: 'worker-1' })).value
   assert.match(again.next, /Do M1-2 now/)

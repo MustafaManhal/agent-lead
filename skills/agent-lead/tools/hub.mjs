@@ -441,6 +441,12 @@ async function startServer(args) {
 
   // ---- MCP ----
   const ok = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 1) }] })
+  /** A worker's answer carries what it skipped (unread messages, a stale card, held locks), so no rule is forgotten. */
+  const withReminders = (agent, result) => {
+    const list = hub.reminders(agent)
+    if (!list.length) return result
+    return { ...result, content: [...result.content, { type: 'text', text: `HUB REMINDERS (do these now):\n${list.map((r) => `- ${r}`).join('\n')}` }] }
+  }
   const fail = (text) => ({ content: [{ type: 'text', text }], isError: true })
   const REACH = {
     inbox: 'delivered: it is waiting in hub_inbox',
@@ -481,11 +487,11 @@ async function startServer(args) {
           : unread
             ? `You have ${unread} unread message(s): hub_inbox now and follow the newest instruction.`
             : todo
-              ? `Do ${todo.key} now (round ${todo.round ?? 1}): follow its prompt below. hub_status with task "${todo.key}" when you start.`
+              ? `Do ${todo.key} now (round ${todo.round ?? 1}): follow its prompt below. First hub_status {task: "${todo.key}", doing: "reading the brief", progress: 5}, then the worker loop in the rules.`
               : waiting
                 ? `Your report for ${waiting.key} waits for the lead's review. Do not change code. hub_status with state "reported" and task "${waiting.key}", ${wait}`
                 : `No task for you yet. hub_status with state "idle", ${wait}`
-        return ok({ agent, role: me.role, next, checkout: me.checkout ?? w?.path ?? null, devPort: w?.port ?? null, hub: `http://127.0.0.1:${server.address().port}/`, myTasks: mine.map((t) => ({ key: t.key, title: t.title, brief: t.brief, round: t.round, state: t.briefState, prompt: todo && t.key === todo.key ? promptFor(t, agent) : undefined })), rules: RULES })
+        return ok({ agent, role: me.role, next, read: 'Read "rules" below now and follow them for the whole session; the hub adds HUB REMINDERS to its answers when you skip one.', rules: RULES, checkout: me.checkout ?? w?.path ?? null, devPort: w?.port ?? null, hub: `http://127.0.0.1:${server.address().port}/`, myTasks: mine.map((t) => ({ key: t.key, title: t.title, brief: t.brief, round: t.round, state: t.briefState, prompt: todo && t.key === todo.key ? promptFor(t, agent) : undefined })) })
       }
       case 'hub_status': {
         const a2 = hub.setStatus(agent, a)
@@ -577,9 +583,9 @@ async function startServer(args) {
         case 'tools/call':
           if (!TOOLS.some((t) => t.name === params?.name)) return error(-32602, `unknown tool ${params?.name}`)
           try {
-            return reply(await callTool(agent, params.name, params.arguments ?? {}, signal))
+            return reply(withReminders(agent, await callTool(agent, params.name, params.arguments ?? {}, signal)))
           } catch (e) {
-            return reply(fail(String(e.message ?? e)))
+            return reply(withReminders(agent, fail(String(e.message ?? e))))
           }
         default:
           return error(-32601, `method not found: ${method}`)
@@ -761,6 +767,7 @@ async function startServer(args) {
           wrapped: (hub.wakers[agent] ?? 0) > Date.now(),
           joined: Boolean(hub.agents[agent]?.joined),
           wake: hub.wake(agent),
+          reminders: hub.reminders(agent),
         })
       }
       if (req.method !== 'POST') return send(res, 404, { error: 'not found' })
@@ -952,7 +959,7 @@ export const CLI_PROMPT = {
 }
 
 export const joinPrompt = (name) =>
-  `You are ${name} on the agent-lead hub. Call the hub_join tool with agent "${name}". It returns the rules and a "next" line: do exactly what "next" says, and keep following the hub rules until the lead says stop.`
+  `You are ${name} on the agent-lead hub. Call the hub_join tool with agent "${name}". It returns "next" and "rules": read the rules once, do exactly what "next" says, and follow the rules' worker loop for the whole session (hub_status with progress at every step, hub_inbox between steps, hub_lock -> edit -> hub_unlock for every edit, report then hub_report, then wait as told). Do what every "HUB REMINDERS" line says at once.`
 
 /**
  * Makes sure `cli` has the hub as a user-level MCP server with no name in it (the name comes from the checkout or

@@ -33,17 +33,32 @@ Other workers may be running in other checkouts. Stay inside the files your brie
 in `$AGENT_LEAD_PORT` for your dev server when it is set. Take a lock (`lock.mjs`) before a shared resource.
 
 ## The hub (when the project runs one)
-When your session has the `agent-lead-hub` MCP tools, the lead, the owner and the other workers are connected live:
-- `hub_join` with your name first (the owner's prompt names you; `hub_whoami` after that) and do what its `next` says. `hub_status` every time what you do changes: the start, each step (reading, building, testing, screenshots, the report), waiting for a lock, blocked (task key + one line), with `progress`: how much of the task is done, 0 to 100 (about 10 after reading, 30 to 70 while building, 80 at the checks, 95 at the report). The owner watches it live as a progress bar on your card. If your `hub_status` has no `progress` field (a session that started before it existed), start `doing` with it: `[60%] building the form`.
-- Before editing a file: `hub_lock` with its repo-relative path. If another agent holds it, the call waits and then
-  gives it to you. Edit, then `hub_unlock` at once: a lock is for seconds, not for the task. If the answer lists
-  `alsoChangedBy`, another checkout changed that file too: keep your edit small and mention it in the report.
-- `hub_inbox` between steps. The lead's or the owner's instruction comes first once your current step is done;
-  "stop" means stop now. Ask the lead with `hub_send` (to "lead", kind "question") instead of guessing.
-- Done: write the report, `hub_report` with two or three lines, then do what its answer says. If the hub can wake
-  you, you may stop: a line is typed into your session when a message comes; then call `hub_inbox`. If it cannot,
-  keep calling `hub_inbox` with `wait_seconds` 50 until an instruction arrives. Then do it (it is the next prompt).
-- Never put secrets, keys or passwords in a hub message.
+When your session has the `agent-lead-hub` MCP tools, the lead, the owner and the other workers are connected live, and
+the owner watches your card (state, task, what you are doing, a progress bar). `hub_join` returns the full rules; this
+is the same worker loop. The hub checks it: when you skip a step, its answers (and, in Claude Code, a hook after any
+tool) add "HUB REMINDERS". Do what they say at once.
+
+1. **Start.** `hub_join` once with your name, then do what its `next` says. Beginning a task:
+   `hub_status {task: "<key>", doing: "reading the brief", progress: 5}`.
+2. **Every step.** Each time what you do changes (reading, each part you build, tests, checks, browser check,
+   screenshots, the report, waiting): `hub_status` with a new one-line `doing` and a higher `progress` (reading 5 to
+   10, building 20 to 70, checks 75 to 85, screenshots 90, report 95). Never let your card go 4 minutes without one
+   while you work.
+3. **Between steps.** `hub_inbox {wait_seconds: 0}`. Act on every message before your next step: the lead's or the
+   owner's instruction or answer comes before your own plan; "stop" means stop now.
+4. **Every edit.** `hub_lock {paths}` → edit → `hub_unlock {paths}` at once. A lock is for seconds, never for a build,
+   a test run, a wait or the whole task. If the answer lists `alsoChangedBy`, another checkout changed that file too:
+   keep your edit small and mention it in the report.
+5. **Stuck or unsure.** `hub_send {to: "lead", kind: "question"}` and `hub_status {state: "blocked"}`. Do not guess.
+   Work on parts that do not depend on the answer; check `hub_inbox` between them.
+6. **Done.** Write the report, then `hub_report {task, summary}` (two or three lines). It sets your card to reported
+   and releases your locks.
+7. **After the report, or with no task.** Do what the answer's `next` says. If the hub can wake you, you may end your
+   turn. If not, call `hub_inbox {wait_seconds: 50}` again and again until an instruction arrives, then do it.
+
+- Restarted or compacted? `hub_whoami` first: it gives your name, task and next step again.
+- Out of quota or context mid-task: write the report with what is done and what is left, `hub_report`, stop.
+- Never start a task nobody gave you, never take another worker's task, never put secrets in a hub message.
 
 ## The focus rule
 Finish the task you are on before anything else. Do the whole brief in the order written (code, tests, checks, report)

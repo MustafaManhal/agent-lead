@@ -10,25 +10,51 @@ const OFFLINE_MS = 3 * 60 * 1000
 // A session's MCP bridge pings every 30 s while the session is open, even when the agent makes no hub call.
 const ALIVE_MS = 90 * 1000
 
-/** The text every agent gets when it connects (MCP `instructions`), and the rules WORKER.md repeats. */
-export const RULES = `You are connected to the agent-lead hub: the lead (boss), the owner and every worker share it.
-- Your name is fixed by your checkout; hub_whoami shows it.
-- Keep your status true: hub_status every time what you do changes (starting the task, each step such as reading,
-  building, testing, screenshots, the report; waiting for a lock; blocked), one line with the task key and
-  "progress": how much of the task is done, 0 to 100 (your honest guess: reading 10, building 30 to 70, checks 80,
-  report 95). The owner watches it live as a progress bar. If your hub_status has no "progress" field, start "doing"
-  with it instead: "[60%] building the form".
-- Before you edit a file: hub_lock with its repo-relative path(s). If another agent holds it, hub_lock waits for the
-  release (up to wait_seconds) and then gives it to you. Edit, then hub_unlock right away; a lock is for the seconds
-  you are editing, not for the whole task.
-- Between steps: hub_inbox (wait_seconds 0). A message from the lead or the owner comes before your own plan once the
-  current step is done; "stop" means stop now.
-- Done with a task: write the report the brief asks for, hub_report with a short summary, hub_unlock, then wait for
-  the next instruction: hub_inbox with wait_seconds ${MAX_WAIT_S - 5}, again and again, until one arrives. Then do it.
-- Never end your turn while you wait for the lead, unless a hub answer ("next") says the hub can wake you: then you
-  may stop, and a line is typed into your session when a message comes. Otherwise keep calling hub_inbox: a worker
-  that ends its turn without a way to be woken cannot be reached.
-- Ask the lead with hub_send (to "lead") instead of guessing. Never put secrets, keys or passwords in a message.`
+// A working agent whose card has not changed for this long gets a reminder on its next hub call.
+export const STATUS_STALE_MS = 4 * 60 * 1000
+// A lock is for the seconds of one edit: held longer than this, the holder is reminded to release it.
+export const LOCK_REMIND_MS = 2 * 60 * 1000
+
+/** The text every agent gets when it connects (MCP `instructions`) and in hub_join; WORKER.md repeats it. */
+export const RULES = `AGENT-LEAD HUB: THE RULES FOR THIS WHOLE SESSION
+The lead plans, assigns, reviews and commits. The owner watches a live board: your card shows your state, task, the
+line you are doing and a progress bar. Workers build. These rules hold until the session ends; the hub checks them and
+adds "HUB REMINDERS" to its answers when you skip one. Do what a reminder says at once.
+
+THE WORKER LOOP: every task, in this order
+1. START. hub_join once with your name, then do what its "next" says. When you begin a task:
+   hub_status {task: "<key>", doing: "reading the brief", progress: 5}.
+2. EVERY STEP. Each time what you do changes (reading, each part you build, tests, checks, browser check,
+   screenshots, the report, waiting for a lock or an answer): hub_status with a new one-line "doing" and a higher
+   "progress" (0 to 100, your honest guess: reading 5 to 10, building 20 to 70, checks 75 to 85, screenshots 90,
+   report 95). Never let your card go ${STATUS_STALE_MS / 60000} minutes without a hub_status while you work.
+3. BETWEEN STEPS. hub_inbox {wait_seconds: 0}. Read every message and act on it before your next step: an
+   instruction or answer from the lead or the owner comes before your own plan. "stop" means stop now.
+4. EVERY EDIT. hub_lock {paths: [the repo-relative files of this one edit]} -> edit -> hub_unlock {paths} at once.
+   A lock is for seconds, never for a build, a test run, a wait or the whole task. If another agent holds the file,
+   hub_lock waits for it; never edit a file someone else holds.
+5. STUCK OR UNSURE. hub_send {to: "lead", kind: "question", task, text} and hub_status {state: "blocked", doing:
+   "waiting for the lead: <question>"}. Do not guess. Keep working on parts that do not depend on the answer and
+   check hub_inbox between them.
+6. DONE. Write the report file the brief names, then hub_report {task, summary: what is done, what is left, what
+   the lead must look at}. That sets your card to reported and releases every lock you hold.
+7. AFTER THE REPORT, OR WITH NO TASK. Do what the answer's "next" says. If the hub can wake you, you may end your
+   turn. If not, call hub_inbox {wait_seconds: ${MAX_WAIT_S - 5}} again and again until an instruction arrives, then do
+   it. Never end your turn when nothing can wake you: a worker that stops that way cannot be reached.
+
+ALWAYS
+- Follow the brief and the project's WORKER.md: work only in your checkout and only on the brief's files.
+- If your session restarts or your context is compacted, call hub_whoami first: it gives your name, task and next.
+- If you run out of quota or context mid-task, write the report with what is done and what is left, hub_report, stop.
+- Going idle or reported releases your locks; still, unlock each edit yourself.
+
+NEVER
+- Never start a task nobody gave you, and never do a task given to another worker.
+- Never commit, push, deploy or install packages (the lead does), and never edit outside your checkout.
+- Never end your turn in the middle of a task without a report.
+- Never put secrets, keys or passwords in a hub message, and never print env files.
+
+THE LEAD reads hub_inbox for reports and questions, answers each one, and gives tasks with hub_assign.`
 
 const now = () => Date.now()
 
@@ -140,8 +166,36 @@ export class Hub {
       a.state = state
     } else if (typeof doing === 'string' && doing) a.state = 'working'
     a.since = now()
+    a.statusAt = now()
+    // An agent that is not working holds no locks: they were for an edit that is over.
+    if (a.state === 'idle' || a.state === 'reported') this.unlock(name)
     this.changed()
     return a
+  }
+
+  /**
+   * What `name` (a worker) skipped, as lines to add to its next hub answer: unread messages, a card that has not
+   * changed while it works, missing progress, locks held past one edit. Empty when all is well.
+   */
+  reminders(name) {
+    const a = this.agents[name]
+    if (!a || a.role !== 'worker') return []
+    const out = []
+    const t = now()
+    const list = this.unread(name)
+    if (list.length) {
+      const last = list[list.length - 1]
+      out.push(`You have ${list.length} unread message(s), latest from ${last.from} (${last.kind}): "${last.text.slice(0, 140).replace(/\s+/g, ' ')}". Call hub_inbox now and act on them before your next step.`)
+    }
+    if (a.state === 'working') {
+      const age = t - (a.statusAt ?? a.since ?? t)
+      if (age > STATUS_STALE_MS) out.push(`Your card has not changed for ${Math.round(age / 60000)} min. Call hub_status now with what you are doing and your progress (0 to 100).`)
+      if (!a.task) out.push('Your card shows no task. Call hub_status with task set to the key you are working on.')
+      else if (a.progress == null || (a.progress === 0 && age > 60 * 1000)) out.push(`Your progress bar for ${a.task} is empty. Call hub_status with progress (0 to 100) and raise it at every step.`)
+    }
+    const held = Object.values(this.locks).filter((l) => l.holder === name && t - l.at > LOCK_REMIND_MS)
+    if (held.length) out.push(`You still hold lock(s) on ${held.map((l) => l.path).join(', ')} (${Math.round((t - Math.min(...held.map((l) => l.at))) / 60000)} min). A lock is for one edit: if it is written, call hub_unlock now.`)
+    return out
   }
 
   /** The bridge of `name`'s session is still running. Changes the board only when the agent comes back online. */

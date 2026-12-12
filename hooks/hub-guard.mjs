@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Claude Code hook for the agent-lead hub (plugin.json declares it).
 //   pre:  before Edit/Write/MultiEdit/NotebookEdit, refuse the edit when another agent holds a hub lock on the file.
-//   post: after any tool, remind the agent of unread hub messages.
+//   post: after any tool, remind the agent of unread hub messages and, for a worker, of a stale card or held locks.
 //   busy: the session started a turn (UserPromptSubmit); idle: it ended one (Stop). The owner's page shows it.
 //   idle, lead: blocks the stop while lead messages are unread, or while no `hub.mjs wait` is running to wake it.
 //   idle, worker that joined: the same, unless the session runs in the wake wrapper.
@@ -98,12 +98,21 @@ async function main() {
     return
   }
   if (mode === 'post') {
-    if (/hub_inbox$/.test(event.tool_name ?? '')) return
+    const tool = event.tool_name ?? ''
+    if (/hub_inbox$/.test(tool)) return
+    // A worker's hub tools already carry the reminders in their own answer.
+    if (agent !== 'lead' && /__hub_[a-z_]+$/.test(tool)) return
     const r = await get(`/api/unread?agent=${encodeURIComponent(agent)}`)
-    if (!r.count) return
-    const last = r.last ? ` Latest from ${r.last.from} (${r.last.kind}): "${r.last.text}"` : ''
+    // A worker gets every reminder (unread messages, a stale card, held locks); the lead only unread messages.
+    const reminders = agent === 'lead' ? [] : (r.reminders ?? [])
+    const lines = reminders.length
+      ? reminders
+      : r.count
+        ? [`${r.count} unread message(s) for ${agent}.${r.last ? ` Latest from ${r.last.from} (${r.last.kind}): "${r.last.text}"` : ''} Call hub_inbox after this step.`]
+        : []
+    if (!lines.length) return
     process.stdout.write(JSON.stringify({
-      hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `agent-lead hub: ${r.count} unread message(s) for ${agent}.${last} Call hub_inbox after this step.` },
+      hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `agent-lead hub reminders for ${agent} (do these now):\n${lines.map((l) => `- ${l}`).join('\n')}` },
     }))
   }
 }

@@ -116,6 +116,23 @@ project still finds the hub: every running hub is listed in `~/.claude/agent-run
 - **Cloud agents** (for example a hosted Devin) cannot reach a hub on this Mac. Keep pasting prompts for them; the
   page still shows their tasks.
 
+## The worker loop and the hub's reminders
+
+Workers get one set of rules, `RULES` in `tools/hub-core.mjs`: the MCP instructions on connect, the `rules` field of
+`hub_join`, and the hub section of `templates/WORKER.md` say the same thing. It is a loop of seven steps: start (status
+with progress), every step (status with a higher progress), between steps (inbox), every edit (lock, edit, unlock),
+stuck (question to the lead, state blocked), done (report file, `hub_report`), after the report (wait as told).
+
+The hub does not rely on memory. Every answer a worker gets from a hub tool ends with "HUB REMINDERS (do these now)"
+when it skipped something, and in Claude Code the guard hook adds the same lines after any other tool:
+- unread messages (with the latest one quoted): call `hub_inbox` now;
+- a working card that has not changed for 4 minutes (`STATUS_STALE_MS`): call `hub_status`;
+- a working card with no task, or a progress bar still empty after a minute: set them;
+- a lock held longer than 2 minutes (`LOCK_REMIND_MS`): release it.
+
+Going `idle` or `reported` releases every lock the worker holds, and a forgotten lock still expires after its
+lifetime (10 minutes by default). The lead gets no reminders except the unread-message line.
+
 ## Waking a sleeping worker
 
 Messages go both ways even after a worker's turn has ended.
