@@ -14,6 +14,8 @@ const ALIVE_MS = 90 * 1000
 export const STATUS_STALE_MS = 4 * 60 * 1000
 // A lock is for the seconds of one edit: held longer than this, the holder is reminded to release it.
 export const LOCK_REMIND_MS = 2 * 60 * 1000
+// A worker gone this long (no hub call and no heartbeat from its session's bridge) loses its locks.
+export const LOCK_OFFLINE_MS = 10 * 60 * 1000
 
 /** The text every agent gets when it connects (MCP `instructions`) and in hub_join; WORKER.md repeats it. */
 export const RULES = `AGENT-LEAD HUB: THE RULES FOR THIS WHOLE SESSION
@@ -48,7 +50,8 @@ ALWAYS
 - Follow the brief and the project's WORKER.md: work only in your checkout and only on the brief's files.
 - If your session restarts or your context is compacted, call hub_whoami first: it gives your name, task and next.
 - If you run out of quota or context mid-task, write the report with what is done and what is left, hub_report, stop.
-- Going idle or reported releases your locks; still, unlock each edit yourself.
+- Going idle or reported releases your locks; still, unlock each edit yourself. If your session is gone for
+  ${LOCK_OFFLINE_MS / 60000} minutes, the hub releases your locks too: take them again before you go on.
 
 NEVER
 - Never start a task nobody gave you, and never do a task given to another worker.
@@ -321,11 +324,22 @@ export class Hub {
 
   reap() {
     let gone = false
+    const freed = {}
     for (const [p, l] of Object.entries(this.locks)) {
-      if (l.until <= now()) {
+      const holder = this.agents[l.holder]
+      // A worker whose session has been gone for LOCK_OFFLINE_MS (no hub call, no bridge heartbeat) cannot unlock:
+      // its locks go, however long it asked for, so nobody waits on a closed session.
+      const lastSign = holder ? Math.max(holder.lastSeen ?? 0, holder.alive ?? 0) : 0
+      const gonePast = holder?.role === 'worker' && lastSign > 0 && now() - lastSign > LOCK_OFFLINE_MS
+      if (l.until <= now() || gonePast) {
         delete this.locks[p]
         gone = true
+        if (gonePast) (freed[l.holder] ??= []).push(p)
       }
+    }
+    for (const [name, paths] of Object.entries(freed)) {
+      this.send('hub', { to: 'lead', kind: 'info', text: `${name} has been offline for ${Math.round(LOCK_OFFLINE_MS / 60000)} min: released its locks on ${paths.join(', ')}.` })
+      this.send('hub', { to: name, kind: 'info', text: `You were offline for ${Math.round(LOCK_OFFLINE_MS / 60000)} min, so the hub released your locks on ${paths.join(', ')}. Take them again (hub_lock) before you edit or run.` })
     }
     if (gone) this.changed()
   }

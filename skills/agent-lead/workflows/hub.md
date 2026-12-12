@@ -131,8 +131,9 @@ when it skipped something, and in Claude Code the guard hook adds the same lines
 - a file lock held longer than 2 minutes (`LOCK_REMIND_MS`): release it. Resource locks in capitals (`HEAVY-RUN`) and
   locks taken with a longer `minutes` on purpose are not nagged.
 
-Going `idle` or `reported` releases every lock the worker holds, and a forgotten lock still expires after its
-lifetime (10 minutes by default). The lead gets no reminders except the unread-message line.
+Going `idle` or `reported` releases every lock the worker holds, a forgotten lock still expires after its lifetime
+(10 minutes by default), and a worker whose session is gone for 10 minutes (`LOCK_OFFLINE_MS`: no hub call and no
+heartbeat from its bridge) loses all its locks, even one taken for longer; the hub tells the lead and the worker. The lead gets no reminders except the unread-message line.
 
 ## Waking a sleeping worker
 

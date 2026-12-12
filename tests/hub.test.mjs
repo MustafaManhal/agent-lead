@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { Hub, LOCK_REMIND_MS, normPath, overlaps, RULES, STATUS_STALE_MS } from '../skills/agent-lead/tools/hub-core.mjs'
+import { Hub, LOCK_OFFLINE_MS, LOCK_REMIND_MS, normPath, overlaps, RULES, STATUS_STALE_MS } from '../skills/agent-lead/tools/hub-core.mjs'
 import { agentName, ensureCli, joinPrompt } from '../skills/agent-lead/tools/hub.mjs'
 import { teamView } from '../skills/agent-lead/team-view.mjs'
 
@@ -155,6 +155,24 @@ test('reminders: a worker is told what it skipped; going idle or reported releas
   await hub.lock('worker-1', { paths: ['src/long.ts'], minutes: 30 })
   for (const l of Object.values(hub.locks)) l.at = Date.now() - 20 * 60 * 1000
   assert.deepEqual(hub.reminders('worker-1'), [], 'a resource lock and a lock taken long on purpose are not nagged')
+
+  hub.agents['worker-1'].lastSeen = Date.now() - 5 * 60 * 1000
+  hub.agents['worker-1'].alive = Date.now() - 5 * 60 * 1000
+  hub.reap()
+  assert.equal(Object.keys(hub.locks).length, 2, 'a short absence keeps the locks (a long build without hub calls)')
+  hub.agents['worker-1'].lastSeen = Date.now() - LOCK_OFFLINE_MS - 1000
+  hub.agents['worker-1'].alive = Date.now() - LOCK_OFFLINE_MS - 1000
+  await hub.lock('lead', { paths: ['docs/x.md'], minutes: 60 })
+  hub.agents.lead.lastSeen = Date.now() - LOCK_OFFLINE_MS - 1000
+  hub.reap()
+  assert.deepEqual(Object.keys(hub.locks), ['docs/x.md'], "an offline worker's locks go, even a long one; the lead's stay")
+  const notes = hub.messages.filter((m) => m.from === 'hub')
+  assert.match(notes.find((m) => m.to === 'lead').text, /worker-1 has been offline for 10 min: released its locks on HEAVY-RUN, src\/long\.ts/)
+  assert.match(notes.find((m) => m.to === 'worker-1').text, /Take them again/)
+  hub.unlock('lead')
+  hub.touch('worker-1')
+  await hub.inbox('worker-1')
+  await hub.lock('worker-1', { paths: ['src/a.ts'] })
 
   hub.setStatus('worker-1', { state: 'reported' })
   assert.deepEqual(Object.keys(hub.locks), [], 'reported releases every lock')
