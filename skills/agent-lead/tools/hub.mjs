@@ -15,6 +15,8 @@
 //   agent-lead-hub worker <name|N> <cli> [args]               open a worker: its checkout, its CLI, the join prompt;
 //                                                              the hub can wake this session later (--no-wake: not)
 //   agent-lead-hub lead <cli>                                 the same for a lead in any CLI
+//   agent-lead-hub join <name|N> [--print]                    the join prompt for a session already open: printed,
+//                                                              copied to the clipboard; starts the hub when down
 // Runtime files live in the repository's shared .git folder, so every worktree finds the same hub:
 // agent-lead-hub.json (port, pid, root) and agent-lead-hub-state.json (agents, messages, locks).
 import { spawn, spawnSync } from 'node:child_process'
@@ -1048,6 +1050,42 @@ async function startWorker(args) {
   await runSession({ cli, argv, dir, env, name, repo, wake: !noWake })
 }
 
+/** Puts `text` on the clipboard when this machine has a clipboard command; returns whether it did. */
+function copyToClipboard(text) {
+  const tries = process.platform === 'darwin' ? [['pbcopy']] : process.platform === 'win32' ? [['clip']] : [['wl-copy'], ['xclip', '-selection', 'clipboard'], ['xsel', '--clipboard', '--input']]
+  for (const [cmd, ...a] of tries) {
+    const r = spawnSync(cmd, a, { input: text, timeout: 5000 })
+    if (!r.error && r.status === 0) return true
+  }
+  return false
+}
+
+/**
+ * agent-lead-hub join <n|name>: the join prompt for a session that is already open (any CLI, any terminal). Prints it
+ * and copies it, and starts the hub when it is down, so pasting the prompt is all the owner does. Unlike
+ * `agent-lead-hub <n> <cli>` it opens no new CLI, so the hub cannot wake that session after it ends its turn.
+ */
+async function joinSession(args) {
+  const dry = flag(args, '--print')
+  const repoArg = opt(args, '--repo', null)
+  const who = args.shift()
+  if (!who) throw new Error('usage: agent-lead-hub join <worker number or name>   e.g. agent-lead-hub join 1')
+  const name = agentName(who)
+  const prompt = joinPrompt(name)
+  const repo = projectFor(repoArg ?? process.cwd(), name)
+  const workers = repo ? workersOf(repo.common) : []
+  const w = workers.find((x) => x.name === name)
+  if (repo && !w && name !== 'lead') throw new Error(`${name} is not a registered worker here (${workers.map((x) => x.name).join(', ') || 'none'}); add one with worker.mjs add`)
+  const hub = repo ? runningHub(repo.common) : null
+  if (dry) return console.log(JSON.stringify({ name, prompt, dir: w?.path ?? null, hub: hub ? `http://127.0.0.1:${hub.port}/` : null }))
+  const live = hub ?? (repo ? await ensureHub(repo) : null)
+  const copied = copyToClipboard(prompt)
+  console.log(`Paste this into the open ${name} session${copied ? ' (copied to the clipboard)' : ''}:\n\n${prompt}\n`)
+  if (w?.path) console.log(`${name} works in ${w.path}${w.port ? ` (dev port ${w.port})` : ''}.`)
+  console.log(live ? `Hub: http://127.0.0.1:${live.port}/` : repo ? 'The hub did not start (see agent-lead-hub.log).' : 'No project found here: run it inside the project or pass --repo <checkout> to check the name and start the hub.')
+  console.log(`The session needs the hub's MCP tools (hub_join): Claude Code started in the worker's checkout loads them from .mcp.json; for another CLI run "agent-lead-hub connect ${name}". If they are missing, close the session and run "agent-lead-hub ${name.replace(/^worker-/, '')} <cli>" instead.`)
+}
+
 /** Whether wake.py can run here (python3 on macOS or Linux). */
 function canWrap() {
   return process.platform !== 'win32' && spawnSync('python3', ['-c', 'import pty, termios'], { timeout: 10_000 }).status === 0
@@ -1160,6 +1198,7 @@ async function main() {
   }
   if (cmd === 'stdio') return stdio(args)
   if (cmd === 'worker') return startWorker(args)
+  if (cmd === 'join') return joinSession(args)
   // Short form: agent-lead-hub 1 codex (or w1, worker-1, lead); with no CLI, the one this agent used last.
   if (cmd && (/^worker-\d+$/.test(agentName(cmd)) || cmd === 'lead')) return startWorker([cmd, ...args])
   if (cmd === 'install-shim') {
@@ -1243,7 +1282,7 @@ Then, every time (new tab, after a restart, or another CLI when one runs out of 
 ${r ? '' : '\n(The hub is not running yet: node <tools>/hub.mjs start --background in the lead checkout.)'}`)
     return
   }
-  console.error('usage: hub.mjs start [--background] | stop | status | stdio | connect [agent] | wait [agent] [--timeout s] | send <to> <text> | release <agent> | install-shim')
+  console.error('usage: hub.mjs start [--background] | stop | status | stdio | connect [agent] | wait [agent] [--timeout s] | send <to> <text> | release <agent> | install-shim | <n> [cli] | join <n>')
   process.exit(2)
 }
 

@@ -365,6 +365,18 @@ test('agent-lead-hub <n> <cli>: finds the checkout from anywhere and builds the 
   await assert.rejects(run('9', 'codex', '--print'), /not a registered worker/)
 })
 
+test('agent-lead-hub join <n>: the join prompt for a session that is already open', async (t) => {
+  const h = await setup(t)
+  const run = (...a) => exec(process.execPath, [HUB, ...a], { cwd: h.base, env: h.env })
+  const j = JSON.parse((await run('join', '1', '--print')).stdout.trim())
+  assert.equal(j.name, 'worker-1')
+  assert.equal(j.prompt, joinPrompt('worker-1'))
+  assert.equal(j.dir, h.wt)
+  assert.equal(JSON.parse((await run('join', 'lead', '--print')).stdout.trim()).prompt, joinPrompt('lead'))
+  await assert.rejects(run('join', '9', '--print'), /not a registered worker/)
+  await assert.rejects(run('join'), /usage: agent-lead-hub join/)
+})
+
 test('ensureCli adds the hub once and replaces a setting pinned to one agent', () => {
   const calls = []
   const fake = (out) => (cmd, a) => {

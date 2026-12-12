@@ -213,6 +213,7 @@ runs out of quota):
 ```
 agent-lead-hub 1 codex      # worker-1 in Codex; also vibe, devin, claude, gemini, qwen, opencode, cursor-agent
 agent-lead-hub 1            # worker-1 again, in the CLI it used last
+agent-lead-hub join 1       # worker-1's session is already open: prints and copies the prompt to paste into it
 ```
 
 It starts the hub if needed, connects that CLI to it the first time, opens the worker's checkout and starts the CLI

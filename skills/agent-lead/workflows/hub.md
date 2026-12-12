@@ -87,6 +87,7 @@ agent-lead-hub 1 codex        # worker-1 in Codex
 agent-lead-hub 2 devin        # worker-2 in Devin CLI
 agent-lead-hub 3 vibe         # worker-3 in Mistral Vibe
 agent-lead-hub 1              # worker-1 again, in the CLI it used last
+agent-lead-hub join 1         # worker-1's session is already open: the prompt to paste into it
 ```
 
 Run it in any terminal: after a restart, a closed tab, or to move a worker to another CLI when one runs out of quota.
@@ -96,6 +97,12 @@ as that worker and do what `hub_join` says next. `next` is the task the lead or 
 not reported yet, or "wait": an idle worker never picks its own task. Supported: vibe, devin, codex, claude,
 gemini, qwen, opencode, cursor-agent; another CLI starts in the checkout with the prompt on the clipboard (connect
 it once by hand: `hub.mjs connect` prints the setting).
+
+A session that is already open (started by hand, in an IDE, before the hub existed) needs no new CLI:
+`agent-lead-hub join <n>` prints the join prompt, copies it to the clipboard and starts the hub when it is down;
+paste it into that session. The session must have the hub's MCP tools (Claude Code started in the worker's checkout
+loads them from `.mcp.json`); if `hub_join` is missing, close it and use `agent-lead-hub <n> <cli>`. Such a session
+is woken only as the table under "Waking a sleeping worker" says for a CLI opened by hand.
 
 `setup.sh` installs `agent-lead-hub` in `~/.claude/agent-runs/` and, when `~/.local/bin` is on the PATH, there too.
 
