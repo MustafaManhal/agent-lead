@@ -54,6 +54,21 @@ test('locks are all or none, wait for a release, and expire', async () => {
   assert.equal(hub.check('w2', 'a.ts').ok, true, 'an expired lock is gone')
 })
 
+test('a lock on a git-ignored file of one checkout never blocks another checkout', async () => {
+  const hub = new Hub()
+  const mine = await hub.lock('worker-1', { paths: ['apps/web/.dev.vars'], local: ['apps/web/.dev.vars'] })
+  assert.equal(mine.granted, true)
+  assert.deepEqual(mine.localOnly, ['apps/web/.dev.vars'])
+  const theirs = await hub.lock('worker-2', { paths: ['apps/web/.dev.vars'], local: ['apps/web/.dev.vars'], waitS: 0 })
+  assert.equal(theirs.granted, true, 'each checkout has its own copy')
+  assert.equal(hub.check('worker-3', 'apps/web/.dev.vars').ok, true, 'a local lock blocks nobody else')
+  assert.equal(Object.keys(hub.locks).length, 2)
+  assert.deepEqual(hub.unlock('worker-1', ['apps/web/.dev.vars']), ['apps/web/.dev.vars'])
+  assert.equal(Object.keys(hub.locks).length, 1, "worker-2's lock stays")
+  await hub.lock('worker-1', { paths: ['src/a.ts'] })
+  assert.equal((await hub.lock('worker-2', { paths: ['src/a.ts'], waitS: 0 })).granted, false, 'tracked files still block')
+})
+
 test('two agents waiting on locks do not wake each other in a loop', async () => {
   const hub = new Hub()
   await hub.lock('w1', { paths: ['x.ts'] })
@@ -354,6 +369,12 @@ test('stdio bridge and the Claude Code guard hook', async (t) => {
       p.on('close', (code) => resolve({ code, out: o }))
       p.stdin.end(JSON.stringify(event))
     })
+  await h.call('lead', 'hub_lock', { paths: ['.agent-lead/prompts.json'], reason: 'lead copy' })
+  const ignoredEdit = { cwd: h.wt, tool_name: 'Edit', tool_input: { file_path: join(h.wt, '.agent-lead/prompts.json') } }
+  assert.equal((await hook('pre', ignoredEdit)).out, '', "a git-ignored file is each checkout's own: another checkout's lock does not block it")
+  const locks = (await h.call('lead', 'hub_locks')).value
+  assert.equal(locks.find((l) => l.path === '.agent-lead/prompts.json')?.local, 'its own checkout only')
+  await h.call('lead', 'hub_unlock', {})
   const edit = { cwd: h.wt, tool_name: 'Edit', tool_input: { file_path: join(h.wt, 'src/settings.ts') } }
   assert.equal((await hook('pre', edit)).out, '', 'free file: no answer')
   await h.call('lead', 'hub_lock', { paths: ['src/settings.ts'], reason: 'renaming' })

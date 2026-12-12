@@ -36,7 +36,8 @@ THE WORKER LOOP: every task, in this order
    A file lock is for seconds, never for a build, a test run, a wait or the whole task. If another agent holds the
    file, hub_lock waits for it; never edit a file someone else holds. A resource lock (a name in capitals such as
    HEAVY-RUN, when the project asks to run builds or test suites one at a time) is held for that one run and released
-   right after it.
+   right after it. Files git ignores (.dev.vars, .env, build output) are your checkout's own copy: a lock on them
+   covers only your checkout and never blocks another worker.
 5. STUCK OR UNSURE. hub_send {to: "lead", kind: "question", task, text} and hub_status {state: "blocked", doing:
    "waiting for the lead: <question>"}. Do not guess. Keep working on parts that do not depend on the answer and
    check hub_inbox between them.
@@ -345,17 +346,24 @@ export class Hub {
   }
 
   /** The locks held by others that cover any of `paths`. */
-  conflicts(name, paths) {
+  /**
+   * The locks held by others that cover any of `paths`. `local` paths are files of the caller's own checkout that git
+   * ignores (.dev.vars, .env, build output): every checkout has its own copy, so nobody else's lock covers them, and a
+   * lock on them (local: true) never blocks anyone else.
+   */
+  conflicts(name, paths, local = []) {
     this.reap()
-    return Object.values(this.locks).filter((l) => l.holder !== name && paths.some((p) => overlaps(p, l.path)))
+    const own = new Set(local)
+    return Object.values(this.locks).filter((l) => l.holder !== name && !l.local && paths.some((p) => !own.has(p) && overlaps(p, l.path)))
   }
 
   /**
    * Locks all of `paths` for `name` at once, or none: when another agent holds one, waits up to waitS for it to be
    * released. Returns { granted, paths, heldBy }. Locks expire after `minutes` (default 10) unless renewed.
    */
-  async lock(name, { paths, reason = '', waitS = 20, minutes = LOCK_MINUTES } = {}, signal) {
+  async lock(name, { paths, reason = '', waitS = 20, minutes = LOCK_MINUTES, local = [] } = {}, signal) {
     const list = [...new Set((Array.isArray(paths) ? paths : [paths]).map(normPath))]
+    const own = new Set((local ?? []).map(normPath).filter(Boolean))
     if (!list.length || list.includes(null)) throw new Error('paths: one or more repo-relative paths (a folder ends with "/")')
     const ttl = Math.min(Math.max(Number(minutes) || LOCK_MINUTES, 1), 120) * 60 * 1000
     const until = now() + Math.min(Math.max(Number(waitS) || 0, 0), MAX_WAIT_S) * 1000
@@ -363,12 +371,15 @@ export class Hub {
     const before = a.state
     try {
       for (;;) {
-        const held = this.conflicts(name, list)
+        const held = this.conflicts(name, list, [...own])
         if (!held.length) {
-          for (const p of list) this.locks[p] = { path: p, holder: name, reason: String(reason).slice(0, 200), at: now(), until: now() + ttl, long: ttl > LOCK_MINUTES * 60 * 1000 }
+          for (const p of list) {
+            const isLocal = own.has(p)
+            this.locks[isLocal ? `${name}::${p}` : p] = { path: p, holder: name, reason: String(reason).slice(0, 200), at: now(), until: now() + ttl, long: ttl > LOCK_MINUTES * 60 * 1000, ...(isLocal ? { local: true } : {}) }
+          }
           if (a.state === 'blocked') a.state = before
           this.changed()
-          return { granted: true, paths: list, heldBy: [] }
+          return { granted: true, paths: list, heldBy: [], ...(own.size ? { localOnly: list.filter((p) => own.has(p)) } : {}) }
         }
         if (now() >= until || signal?.aborted) {
           return { granted: false, paths: list, heldBy: held.map(({ path, holder, reason: why, until: u }) => ({ path, holder, reason: why, expiresInS: Math.round((u - now()) / 1000) })) }
@@ -389,13 +400,13 @@ export class Hub {
   unlock(name, paths = null, { force = false } = {}) {
     const list = paths && paths.length ? paths.map(normPath).filter(Boolean) : null
     const released = []
-    for (const [p, l] of Object.entries(this.locks)) {
+    for (const [key, l] of Object.entries(this.locks)) {
       const mine = l.holder === name || force
       if (!mine) continue
-      if (list && !list.some((x) => x === p || overlaps(x, p))) continue
+      if (list && !list.some((x) => x === l.path || overlaps(x, l.path))) continue
       if (list === null && l.holder !== name) continue
-      delete this.locks[p]
-      released.push(p)
+      delete this.locks[key]
+      released.push(l.path)
     }
     this.touch(name)
     if (released.length) this.changed()
@@ -403,9 +414,9 @@ export class Hub {
   }
 
   /** Whether `name` may edit `path` now: { ok } or { ok: false, holder, reason }. */
-  check(name, path) {
+  check(name, path, { local = false } = {}) {
     const p = normPath(path)
-    if (!p) return { ok: true }
+    if (!p || local) return { ok: true }
     const held = this.conflicts(name, [p])
     return held.length ? { ok: false, holder: held[0].holder, path: held[0].path, reason: held[0].reason } : { ok: true }
   }

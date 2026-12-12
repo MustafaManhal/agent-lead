@@ -362,6 +362,15 @@ async function startServer(args) {
     return list
   }
   const registryInfo = (name) => workersOf(common).find((w) => w.name === name)
+  /** The paths git ignores in `name`'s own checkout (.dev.vars and the like): each checkout has its own copy. */
+  const ignoredIn = (name, paths) => {
+    const dir = registryInfo(name)?.path ?? (name === 'lead' ? root : hub.agents[name]?.checkout)
+    const list = paths.map(normPath).filter(Boolean)
+    if (!dir || !list.length || !existsSync(dir)) return []
+    const r = gitIn(dir, 'check-ignore', '--', ...list)
+    const out = new Set((r.stdout ?? '').split('\n').map((x) => normPath(x)).filter(Boolean))
+    return list.filter((p) => out.has(p))
+  }
   const agentView = () =>
     hub.list().map((a) => {
       const w = registryInfo(a.name)
@@ -517,10 +526,11 @@ async function startServer(args) {
         return ok(list.map((m) => ({ from: m.from, kind: m.kind, task: m.task, at: new Date(m.at).toISOString(), text: m.text })))
       }
       case 'hub_lock': {
-        const r = await hub.lock(agent, { paths: a.paths, reason: a.reason, waitS: a.wait_seconds ?? 20, minutes: a.minutes }, signal)
+        const local = ignoredIn(agent, Array.isArray(a.paths) ? a.paths : [a.paths])
+        const r = await hub.lock(agent, { paths: a.paths, reason: a.reason, waitS: a.wait_seconds ?? 20, minutes: a.minutes, local }, signal)
         const others = agentView().filter((x) => x.name !== agent && x.role !== 'owner')
         const alsoChanged = []
-        for (const x of others) for (const p of r.paths) if (x.changed.some((c) => c === p || (p.endsWith('/') && c.startsWith(p)))) alsoChanged.push({ agent: x.name, path: p })
+        for (const x of others) for (const p of r.paths.filter((q) => !(r.localOnly ?? []).includes(q))) if (x.changed.some((c) => c === p || (p.endsWith('/') && c.startsWith(p)))) alsoChanged.push({ agent: x.name, path: p })
         if (!r.granted) return ok({ ...r, next: 'Still held. Work on something else, call hub_lock again, or hub_send the holder.' })
         return ok({ ...r, ...(alsoChanged.length ? { alsoChangedBy: alsoChanged, note: 'These files are also changed (not landed yet) in another checkout: keep your edit small and tell that agent or the lead.' } : {}), next: 'Edit now, then hub_unlock these paths.' })
       }
@@ -528,7 +538,7 @@ async function startServer(args) {
         return ok({ released: hub.unlock(agent, a.paths ?? null) })
       case 'hub_locks':
         hub.reap()
-        return ok(Object.values(hub.locks).map((l) => ({ path: l.path, holder: l.holder, reason: l.reason, expiresInS: Math.round((l.until - Date.now()) / 1000) })))
+        return ok(Object.values(hub.locks).map((l) => ({ path: l.path, holder: l.holder, reason: l.reason, expiresInS: Math.round((l.until - Date.now()) / 1000), ...(l.local ? { local: 'its own checkout only' } : {}) })))
       case 'hub_board': {
         const b = computeBoard()
         const tasks = b.tasks.filter((t) => (!a.status || t.status === a.status) && (!a.milestone || t.milestone === a.milestone))
@@ -729,7 +739,8 @@ async function startServer(args) {
         const agent = named(url.searchParams.get('agent'))
         if (!agent) return send(res, 400, { error: 'agent?' })
         touch(agent)
-        return send(res, 200, hub.check(agent, url.searchParams.get('path') ?? ''))
+        const p = url.searchParams.get('path') ?? ''
+        return send(res, 200, hub.check(agent, p, { local: ignoredIn(agent, [p]).length > 0 }))
       }
       if (url.pathname === '/api/ping') {
         const agent = named(url.searchParams.get('agent'))
