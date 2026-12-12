@@ -490,6 +490,9 @@ async function startServer(args) {
         // of the same worker first ("wait"): the instruction is what counts.
         const todo = mine.find((t) => (t.briefState === 'round' || t.briefState === 'ready') && given(t)) ?? mine.find((t) => t.briefState === 'wait' && given(t))
         const waiting = mine.find((t) => t.briefState === 'report')
+        // Assigned but not workable now (its needs are not done, or a step waits for the lead): say so, not "no task".
+        // Only a task really given to this worker (an instruction for it), not one the plan merely suggests.
+        const held = mine.find((t) => t.briefState !== 'done' && hub.messages.some((m) => m.to === agent && m.kind === 'instruction' && m.task === t.key))
         const unread = hub.unread(agent).length
         if (name === 'hub_join') me.joined = true
         const wait = waitText(agent)
@@ -501,7 +504,9 @@ async function startServer(args) {
               ? `Do ${todo.key} now (round ${todo.round ?? 1}): follow its prompt below. First hub_status {task: "${todo.key}", doing: "reading the brief", progress: 5}, then the worker loop in the rules.`
               : waiting
                 ? `Your report for ${waiting.key} waits for the lead's review. Do not change code. hub_status with state "reported" and task "${waiting.key}", ${wait}`
-                : `No task for you yet. hub_status with state "idle", ${wait}`
+                : held
+                  ? `Your task ${held.key} (${held.brief}) is assigned to you but on hold: ${held.needs?.length ? `it needs ${held.needs.join(', ')} first, or ` : ''}it waits for the lead's go for its next step. Do not start other work. hub_status {task: "${held.key}", state: "waiting", doing: "waiting for the lead's go"}, ${wait}`
+                  : `No task for you yet. hub_status with state "idle", ${wait}`
         return ok({ agent, role: me.role, next, read: 'Read "rules" below now and follow them for the whole session; the hub adds HUB REMINDERS to its answers when you skip one.', rules: RULES, checkout: me.checkout ?? w?.path ?? null, devPort: w?.port ?? null, hub: `http://127.0.0.1:${server.address().port}/`, myTasks: mine.map((t) => ({ key: t.key, title: t.title, brief: t.brief, round: t.round, state: t.briefState, prompt: todo && t.key === todo.key ? promptFor(t, agent) : undefined })) })
       }
       case 'hub_status': {

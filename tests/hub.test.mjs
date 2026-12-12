@@ -463,6 +463,14 @@ test('a task the lead gave stays the worker\'s task even when an older brief of 
   const again = (await h.call('worker-1', 'hub_whoami')).value
   assert.match(again.next, /Do M1-3 now/)
   assert.doesNotMatch(again.next, /No task/)
+
+  // After a step report, an assigned task that cannot go on yet is "on hold", never "no task".
+  await h.call('worker-1', 'hub_report', { task: 'M1-3', summary: 'step 1 ready' })
+  await h.call('lead', 'hub_send', { to: 'worker-1', kind: 'answer', task: 'M1-3', text: 'thanks, wait for my go' })
+  await h.call('worker-1', 'hub_inbox')
+  const held = (await h.call('worker-1', 'hub_whoami')).value
+  assert.doesNotMatch(held.next, /No task for you yet/)
+  assert.match(held.next, /M1-3|report/)
 })
 
 test('agent-lead-hub <n> <cli>: finds the checkout from anywhere and builds the CLI command', async (t) => {
