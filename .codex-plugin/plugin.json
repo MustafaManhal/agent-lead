@@ -1,7 +1,7 @@
 {
   "name": "agent-lead",
-  "version": "0.32.1",
-  "description": "Lead a project with a worker agent: start with the Lead skill, review reports, and inspect runs with Agent.",
+  "version": "0.33.0",
+  "description": "Lead a project with a worker agent or alone (Solo): start with the Lead skill, review reports, and inspect runs with Agent.",
   "author": {
     "name": "Mustafa Manhal"
   },

@@ -2,12 +2,13 @@
 
 You are probably the lead agent: the coding agent in the user's main session. This file explains the whole system so you can run it, fix it, or extend it to a new CLI without guessing. The operating procedure is the skill (`skills/agent-lead/SKILL.md`, started by the `/lead` command); this is the reference behind it.
 
-## Two workflows
+## Three workflows
 
 - **Handoff**: the user runs the worker in their own tool and pastes the one-line prompts the lead gives them. Briefs, reports and review rounds are files in the project's `.agent-lead/briefs/`; the user says "report ready" when the worker is done. No scripts, no pane. (`skills/agent-lead/workflows/handoff.md`)
 - **Pane**: the lead launches the worker headless with `agent-run` and the `/agent` pane shows the run live. Everything below about the launcher, the wrapper, the event formats and the pane applies to this mode. (`skills/agent-lead/workflows/pane.md`)
+- **Solo**: no worker. The lead builds, checks, reviews its own diff and ships every item, with the same checklist, tools and ship steps; briefs are optional and there is no worker checkout. (`skills/agent-lead/workflows/solo.md`)
 
-Both share the same project files (`.agent-lead/LEAD.md`, `WORKER.md`, `status.md`, `briefs/`), the six product docs (PRD, TRD, UI/UX design, app flow, backend schema, implementation plan; the last is the checklist), the review checklist (`review.md`) and the ship steps (SKILL.md section 3).
+All three share the same project files (`.agent-lead/LEAD.md`, `WORKER.md`, `status.md`, `briefs/`), the six product docs (PRD, TRD, UI/UX design, app flow, backend schema, implementation plan; the last is the checklist), the review checklist (`review.md`) and the ship steps (SKILL.md section 3).
 
 ## Codex host
 
@@ -35,8 +36,8 @@ The app scanner that used to be `tools/scan.mjs` is now a separate repo: https:/
 | The worker | any coding agent CLI (agy, Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode, Cursor Agent, Aider, …) | Implementer. Writes code, runs allow-listed commands. Never commits. |
 | You, the lead | the user's coding session | Plan, brief, review, send fixes, land. |
 | The user | watching | Approves design decisions and anything that ships. |
-| Command `/lead` | `skills/agent-lead/lead-command.md`, installed to `~/.claude/commands/lead.md` by `install-lead.sh` (plugin commands always show as `/agent-lead:…`; a user command is plain `/lead`) | The only user command. Asks the workflow (Handoff or Pane) on first setup or on a switch, then reads `.agent-lead/LEAD.md` or runs the project setup. |
-| Skill `agent-lead` (`user-invocable: false`, so only `/lead` shows in the menu) | `skills/agent-lead/SKILL.md` + `project-setup.md`, `foundation.md`, `research.md`, `playwright.md`, `review.md`, `workflows/`, `clis.md` | The procedure: setup, the six docs, the item loop, review, shipping, both workflows. |
+| Command `/lead` | `skills/agent-lead/lead-command.md`, installed to `~/.claude/commands/lead.md` by `install-lead.sh` (plugin commands always show as `/agent-lead:…`; a user command is plain `/lead`) | The only user command. Asks the workflow (Handoff, Pane or Solo) on first setup or on a switch, then reads `.agent-lead/LEAD.md` or runs the project setup. |
+| Skill `agent-lead` (`user-invocable: false`, so only `/lead` shows in the menu) | `skills/agent-lead/SKILL.md` + `project-setup.md`, `foundation.md`, `research.md`, `playwright.md`, `review.md`, `workflows/`, `clis.md` | The procedure: setup, the six docs, the item loop, review, shipping, the three workflows. |
 | Templates | `skills/agent-lead/templates/` | The six docs (`docs/`), `LEAD.md`, `WORKER.md`, `brief.md`, `review-round.md`, `status.md`, `decisions.md`, `AGENTS.md` pointer section, `allow-lists.md`. |
 | Tools | `skills/agent-lead/tools/` + `tools.md` | Project-independent commands for the loop (`next`, `check`, `done`, `ship`, `land`), code reading (`outline`, `show`, `rep`, `snippet`), the app and the reference product (`play`, `observe`, `audit-ui`, `measure.js`, `macos/*.swift`), research (`research.py`, `ask`), `lock`, `prompts` (every worker prompt from the briefs; the page shows them per task), and the 0.14 set: `verify` (mechanical review), `map` (repo map), `worker` (parallel workers: worktree, port and log each), `intake` (GitHub issues into the plan), `handoff` (generated session state). Shared code in `tools/lib.mjs`: project root, `.agent-lead/config.json` with detection, loading Playwright from the project. |
 | Checklist page | `skills/agent-lead/plan-page.mjs` + `board-view.mjs` + `checklist-page.md` | The plan as one HTML page (a Needs attention box, progress, a Workers panel, the milestone in progress open; every open task's prompt ready to copy). Published with the `db` and `user` capabilities it is the owner's board: status and worker menus and an Add a worker form, whose changes `tools/board.mjs` applies to the plan, the assignments and the worker registry. Asked once per project, published with the Artifact tool to one stable link (or kept local), rebuilt after every checklist change. |

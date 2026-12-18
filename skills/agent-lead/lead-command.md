@@ -1,5 +1,5 @@
 ---
-description: Lead this project with a worker agent - pick the workflow, then set up (six docs, checklist) or resume where the last session stopped
+description: Lead this project, with a worker agent or alone - pick the workflow, then set up (six docs, checklist) or resume where the last session stopped
 argument-hint: "[goal or note]"
 ---
 
@@ -16,6 +16,7 @@ tool and launcher/status paths; the launched-worker choice uses a terminal viewe
      prompts you give them; they say "report ready" when the worker is done.
    - **Pane**: you launch the worker CLI with `agent-run` and the user watches it live in the `/agent` pane.
      The plugin set it up on install (`workflows/pane.md` if it is missing).
+   - **Solo**: no worker; you build, test, review and commit every item yourself (`workflows/solo.md`).
 2. Look for `.agent-lead/LEAD.md`.
    - **Found**: read it fully and follow its "Start of every session" steps. If the chosen workflow differs from
      LEAD.md's, switch to it and record the change (and its date) in LEAD.md.
@@ -24,4 +25,4 @@ tool and launcher/status paths; the launched-worker choice uses a terminal viewe
 3. The arguments are the user's goal or note for this session: take them into account.
 4. End by telling the user, in a few short lines, where things stand and what happens next, with the checklist page
    link (`checklist-page.md`; ask about the page once if LEAD.md has no "Checklist page" row). In Handoff mode, end
-   with the worker prompt for the next item in its own code block.
+   with the worker prompt for the next item in its own code block. In Solo mode, start the next item.

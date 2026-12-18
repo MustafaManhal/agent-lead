@@ -37,6 +37,9 @@ when it ran; ask it only when the skill was started without `/lead`.
      or uses a tool `agent-run` does not launch.
    - "Pane (I launch the worker, you watch /agent)" — you start the worker CLI headless with `agent-run`; the
      `/agent` pane shows every step live. The plugin set it up on install (`workflows/pane.md` if it is missing).
+   - "Solo (I do all the work, no worker)" — no second agent: you build, test, review and commit each item yourself
+     (`workflows/solo.md`). Recommend it when the user wants only the lead to work. With Solo, skip questions 2 and
+     4, write no WORKER.md, and do not require briefs before the loop (SKILL.md 2b does not apply).
 2. **Worker** — which agent and, if they care, which model; and a backup worker (another CLI, or a cheaper model
    of the same one) for when the first runs out of quota. Together they are the worker chain in LEAD.md. Pane needs a CLI `agent-run` knows (`clis.md`) or any CLI
    through `run-agent.sh`. Handoff works with anything.

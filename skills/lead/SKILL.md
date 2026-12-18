@@ -1,6 +1,6 @@
 ---
 name: lead
-description: Start or resume leading a project with a worker agent. Choose Handoff or a launched worker, then use the agent-lead workflow for briefs, review, and commits.
+description: Start or resume leading a project, with a worker agent or alone. Choose Handoff, a launched worker or Solo (the lead does all the work), then use the agent-lead workflow for briefs, review, and commits.
 ---
 
 In the desktop app, type `/lead` and select Lead from the slash menu. CLI/IDE users can invoke `$lead`.

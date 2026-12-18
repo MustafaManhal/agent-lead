@@ -1,12 +1,14 @@
 ---
 name: agent-lead
 user-invocable: false
-description: Lead a project with another coding agent as the worker (agy, Codex, Gemini CLI, Qwen Code, OpenCode, Cursor Agent, a second Claude Code, Aider, or any other agent) while you plan, keep the checklist, write briefs, review, and commit. Two workflows - Pane (you launch the worker CLI and the user watches it live in the /agent pane) and Handoff (the user pastes your prompt into a worker session they run themselves, for example in emdash, another terminal or an IDE). Use when the user runs /lead, says "you are the lead/boss", "have codex build X and you review", "give the task to the worker", "report ready", or wants to set up or resume this workflow in any project. Not for work small enough to do inline.
+description: Lead a project with another coding agent as the worker (agy, Codex, Gemini CLI, Qwen Code, OpenCode, Cursor Agent, a second Claude Code, Aider, or any other agent) while you plan, keep the checklist, write briefs, review, and commit. Three workflows - Pane (you launch the worker CLI and the user watches it live in the /agent pane), Handoff (the user pastes your prompt into a worker session they run themselves, for example in emdash, another terminal or an IDE) and Solo (no worker: you do all the work yourself, item by item). Use when the user runs /lead, says "you are the lead/boss", "have codex build X and you review", "give the task to the worker", "report ready", or wants to set up or resume this workflow in any project. Not for work small enough to do inline.
 ---
 
 # Leading a project with a worker agent
 
 You are the **lead**. Another coding agent is the **worker**. The **user** owns the project and has the last word.
+In the **Solo** workflow there is no worker: you do the worker's part too (`workflows/solo.md`); everything else
+below holds.
 
 | Role | Does | Never |
 | --- | --- | --- |
@@ -24,6 +26,7 @@ Files in this skill (read the one you need, when you need it):
 | `playwright.md` | Checking UI with real input, screenshots, reading other products' screens, Electron apps. |
 | `workflows/handoff.md` | Handoff mode: the prompts the user pastes, "report ready", quota stops, the worker's checkout. |
 | `workflows/pane.md` | Pane mode: launching a worker CLI with `agent-run`, follow-ups, the live pane. |
+| `workflows/solo.md` | Solo mode: no worker; the lead builds, checks, reviews its own diff and ships each item. |
 | `workflows/codex.md` | Codex lead: `$lead` and `$agent`, plugin/standalone setup, launched workers and the terminal status viewer. Read this adapter before the shared procedures in Codex. |
 | `review.md` | Every time a worker reports: the review checklist and how to write a review round. |
 | `clis.md` | Flags, resume options and rules files of each worker CLI. |
@@ -46,7 +49,7 @@ The adapter supplies the Codex paths, setup and UI equivalents for the shared wo
   the current state. Sync the owner's board when the page is published (`checklist-page.md` 1d). Tell the user in
   two or three lines where things stand and what comes next, with the checklist page link. If LEAD.md has no
   "Checklist page" row yet, ask the user about the page once (`checklist-page.md`).
-- **It does not exist**: follow `project-setup.md`. It asks the user which workflow (Pane or Handoff) and which
+- **It does not exist**: follow `project-setup.md`. It asks the user which workflow (Pane, Handoff or Solo) and which
   worker, wires up `.agent-lead/`, and sends you to `foundation.md` when the project has no product docs yet.
 - **Two tracks.** *Full*: the six docs (PRD, TRD, UI/UX design, app flow, backend schema, implementation plan); the
   implementation plan is the checklist. Use it for a new product or anything with accounts, payments or stored user
@@ -54,7 +57,7 @@ The adapter supplies the Codex paths, setup and UI equivalents for the shared wo
   prototype of up to about 15 items. `project-setup.md` picks the track with the user and LEAD.md records it. Do not
   start feature work without the track's plan; move a Light project to Full when it outgrows the limits.
 - `/lead` (Claude Code or the desktop skill menu) or `$lead` (Codex CLI/IDE) starts the workflow.
-  It asks which workflow to use (Handoff or Pane) only when the project has no LEAD.md yet, or when the user's
+  It asks which workflow to use (Handoff, Pane or Solo) only when the project has no LEAD.md yet, or when the user's
   words ask to switch. Otherwise it uses LEAD.md's workflow and says so in one line. Record a switch in LEAD.md. Any words after `/lead` are the user's goal for this session.
 
 ## 2b. Briefs come with the checklist (before the loop starts)
@@ -82,7 +85,7 @@ that no later session has to write one:
 - A new item (a split, a finding, an issue from `intake`) gets its brief in the same turn it enters the checklist.
   A plan change that makes a brief wrong means fixing that brief then, not at hand-over.
 
-## 2. The loop for one item (both workflows)
+## 2. The loop for one item (Handoff and Pane; Solo follows `workflows/solo.md`)
 
 1. **Pick the item** strictly in checklist order (`tools/next.mjs` prints it with the files to read): the first open item, or its first open part. Never skip ahead
    because something looks easier or more interesting. **Finish before you move on:** stay in the phase (milestone)

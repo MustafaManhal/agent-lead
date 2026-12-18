@@ -11,8 +11,10 @@ project. Both have plugin packages; Gemini CLI, OpenCode and Cursor can use the 
   other agent) does about 95% of each item: research, code, tests, checks in the running app, and a written report.
   It never commits.
 - **You** pick the workflow and the worker, approve the docs and the plan, and decide what ships.
+- **Or no worker at all**: in the Solo workflow the lead does every item itself, with the same docs, checklist,
+  review and ship steps.
 
-## Two workflows
+## Three workflows
 
 | | Handoff | Pane |
 | --- | --- | --- |
@@ -23,6 +25,11 @@ project. Both have plugin packages; Gemini CLI, OpenCode and Cursor can use the 
 | Worker can | Use the project's real tools (dev server, browser, screenshots) | Run only allow-listed commands (widen per run) |
 | Setup | None | None (the plugin sets itself up) |
 
+**Solo** (the third workflow): no worker. The lead picks each item in checklist order, builds it, runs the checks,
+checks it in the app, reviews its own diff with the same review checklist and ships it. Briefs are optional and
+there is no worker checkout. Use it when you want only the lead to work
+([`workflows/solo.md`](skills/agent-lead/workflows/solo.md)).
+
 ## Start
 
 In any project, run:
@@ -32,7 +39,7 @@ In any project, run:
 ```
 
 or `/lead build the settings screen` (words after `/lead` are your goal for the session). `/lead` is the only
-command. The first time in a project it asks which workflow style you want: Handoff or Pane (say "switch to pane" later to
+command. The first time in a project it asks which workflow style you want: Handoff, Pane or Solo (say "switch to pane" later to
 change it). The first time, the lead then:
 
 1. Looks around the project (git, stack, commands, existing docs and checklists).
@@ -65,7 +72,7 @@ Every later session: run `/lead` again; the lead reads
 
 | Part | What it does |
 | --- | --- |
-| `/lead` command | The only command (installed by `install-lead.sh`). Asks which workflow (Handoff or Pane), then starts or resumes the lead workflow in the current project. |
+| `/lead` command | The only command (installed by `install-lead.sh`). Asks which workflow (Handoff, Pane or Solo), then starts or resumes the lead workflow in the current project. |
 | `agent-lead` skill | Started by `/lead` (hidden from the slash menu). `SKILL.md` (the procedure) plus `project-setup.md`, `foundation.md`, `research.md`, `playwright.md`, `review.md`, `workflows/handoff.md`, `workflows/pane.md` and `clis.md`. |
 | Templates | The six docs, `LEAD.md`, `WORKER.md`, `brief.md`, `review-round.md`, `status.md`, `decisions.md`, an `AGENTS.md` pointer section, allow lists. |
 | Checklist page | Every project gets one (you are asked once): the plan as a page with overall progress, the next item, milestone cards that fold away when done, Details for long notes, Expand all / Collapse all / Hide done, light and dark, phone-friendly. Published privately with the Artifact tool to one link that stays the same, or kept as a local file. Rebuilt after every checklist change. Built by `plan-page.mjs`. |
